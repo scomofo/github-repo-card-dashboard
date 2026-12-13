@@ -1997,6 +1997,7 @@
                   name
                   target {
                     ... on Commit {
+                      oid
                       committedDate
                       messageHeadline
                       url
@@ -2075,6 +2076,7 @@
         topics: (repo.repositoryTopics?.nodes || []).map((node) => node.topic?.name).filter(Boolean),
         defaultBranch: repo.defaultBranchRef?.name || 'default',
         lastCommit: commit ? {
+          sha: commit.oid,
           date: commit.committedDate,
           message: commit.messageHeadline || '',
           url: commit.url,
@@ -2119,9 +2121,18 @@
         const batch = repos.slice(index, index + limit);
         const enriched = await Promise.all(batch.map(async (repo) => {
           try {
-            const path = `/repos/${repo.fullName}/actions/runs?per_page=6&branch=${encodeURIComponent(repo.defaultBranch)}`;
-            const data = await githubRest(path);
-            return { ...repo, workflow: normalizeRuns(data.workflow_runs || []) };
+            if (!repo.lastCommit?.sha) return { ...repo, workflow: normalizeRuns([]) };
+            const path = `/repos/${repo.fullName}/actions/runs?branch=${encodeURIComponent(repo.defaultBranch)}&head_sha=${encodeURIComponent(repo.lastCommit.sha)}&per_page=100`;
+            const runs = [];
+            let total = 0;
+            for (let page = 1; page <= 10; page++) {
+              const data = await githubRest(`${path}&page=${page}`);
+              const batchRuns = data.workflow_runs || [];
+              runs.push(...batchRuns);
+              total = data.total_count ?? runs.length;
+              if (batchRuns.length < 100 || runs.length >= total) break;
+            }
+            return { ...repo, workflow: normalizeRuns(runs, runs.length >= total) };
           } catch (error) {
             const text = error.status === 404 ? 'Actions disabled' : 'Actions unavailable';
             return { ...repo, workflow: { status: 'none', conclusion: null, text, history: [] } };
@@ -2136,10 +2147,25 @@
       return results;
     }
 
-    function normalizeRuns(runs) {
+    function normalizeRuns(runs, complete = true) {
       const history = runs.slice(0, 6).map((run) => runTone(run));
-      const run = runs[0];
-      if (!run) return { status: 'none', conclusion: null, text: 'No Actions runs', history: [] };
+      if (!complete) return { status: 'unknown', conclusion: null, text: 'Incomplete Actions results', history };
+      if (!runs.length) return { status: 'none', conclusion: null, text: 'No Actions runs', history };
+      const latest = new Map();
+      for (const candidate of runs) {
+        const key = candidate.workflow_id ?? candidate.path ?? candidate.name;
+        const previous = latest.get(key);
+        if (!previous || candidate.run_number > previous.run_number ||
+            (candidate.run_number === previous.run_number && candidate.run_attempt > previous.run_attempt)) {
+          latest.set(key, candidate);
+        }
+      }
+      const workflows = [...latest.values()];
+      const run = workflows.find(item => runTone(item) === 'danger')
+        || workflows.find(item => item.status !== 'completed')
+        || workflows.find(item => !['success', 'skipped', 'neutral'].includes(item.conclusion))
+        || workflows.find(item => item.conclusion === 'success')
+        || workflows[0];
       const details = {
         name: run.name || run.display_title || 'Workflow',
         title: run.display_title || '',

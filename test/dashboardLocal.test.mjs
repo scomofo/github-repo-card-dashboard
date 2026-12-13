@@ -68,7 +68,7 @@ function harness(fetch, { protocol = 'http:' } = {}) {
     window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
     console, setTimeout, clearTimeout, setInterval, clearInterval
   });
-  vm.runInContext(`${script}\nglobalThis.dashboardTest = { state, els, bindEvents, handleCardActivation, handleCardDoubleClick, localPrimaryAction, runLocalAction, updateInstalledRepos, stashDirtyAndUpdate, checkServer, renderLocalRepo, renderLocalPanel, readLocalStatus, cardIcon };`, context);
+  vm.runInContext(`${script}\nglobalThis.dashboardTest = { normalizeRuns, state, els, bindEvents, handleCardActivation, handleCardDoubleClick, localPrimaryAction, runLocalAction, updateInstalledRepos, stashDirtyAndUpdate, checkServer, renderLocalRepo, renderLocalPanel, readLocalStatus, cardIcon };`, context);
   const api = context.dashboardTest;
   api.state.server = { checked: true, online: true, localRepos: true, projectInstall: true, csrfToken: 'local-session-secret', platform: 'darwin', openai: false, model: '' };
   api.state.local.gitAvailable = true;
@@ -83,6 +83,19 @@ function harness(fetch, { protocol = 'http:' } = {}) {
   };
   return api;
 }
+
+test('CI status considers each workflow on the head and ignores superseded attempts', () => {
+  const api = harness(async () => { throw new Error('Unexpected request'); });
+  const docs = { workflow_id: 10, run_number: 2, run_attempt: 1, name: 'Docs', status: 'completed', conclusion: 'success' };
+  const failed = { ...docs, workflow_id: 20, name: 'Tests', conclusion: 'failure' };
+  const rerun = { ...failed, run_attempt: 2, conclusion: 'success' };
+  assert.equal(api.normalizeRuns([docs, failed]).status, 'failure');
+  assert.equal(api.normalizeRuns([failed, docs]).name, 'Tests');
+  assert.equal(api.normalizeRuns([failed, docs, rerun]).status, 'success');
+  assert.equal(api.normalizeRuns([docs, { ...failed, status: 'in_progress' }]).status, 'running');
+  assert.equal(api.normalizeRuns([docs], false).status, 'unknown');
+  assert.equal(api.normalizeRuns([]).status, 'none');
+});
 
 test('a repeated clone request executes once and keeps the browser token out of local requests', async () => {
   const requests = [];
