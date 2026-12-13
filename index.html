@@ -386,7 +386,9 @@
       flex-wrap: wrap;
     }
 
-    .toolbar-right .select { min-height: 32px; font-size: 12.5px; }
+    .toolbar-right .select, .toolbar-right .ghost { min-height: 32px; font-size: 12.5px; }
+
+    #clearEmptyFilters { display: flex; margin: 12px auto 0; }
 
     .segmented {
       display: inline-flex;
@@ -806,6 +808,9 @@
     }
 
     .flag .icon { width: 13px; height: 13px; }
+    .pin-button { min-height: 28px; width: 28px; padding: 0; }
+    .pin-button[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-soft); border-color: currentColor; }
+    .pin-button[aria-pressed="true"] .icon { fill: currentColor; }
 
     .badge-row {
       display: flex;
@@ -1350,6 +1355,7 @@
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
     <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4z"/></symbol>
     <symbol id="i-fork" viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></symbol>
     <symbol id="i-commit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="1.05" y1="12" x2="7" y2="12"/><line x1="17.01" y1="12" x2="22.96" y2="12"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
@@ -1411,7 +1417,7 @@
       <details class="local-help">
         <summary>How local app installation works</summary>
         <p><strong>Install locally</strong> downloads the source, installs dependencies, and creates a double-clickable launcher in <code>~/Applications/Repo Apps</code> (macOS) or <code>%APPDATA%\Repo Dashboard Apps</code> (Windows).
-          Automatic setup supports Node projects with a <code>dev</code> or <code>start</code> script, Godot projects (the launcher opens the Godot editor), and plain HTML sites. Other projects are downloaded with a message explaining that manual setup is needed.</p>
+          Automatic setup supports Node projects with a <code>dev</code> or <code>start</code> script, Godot games with a configured main scene, and plain HTML sites. Other projects are downloaded with a message explaining that manual setup is needed.</p>
         <p>Installing or updating runs the project's package scripts on your Mac. Choose repositories you trust.
           Use <strong>Launch app</strong> to run an installed app. For details and source-only actions, choose <strong>Details</strong>.</p>
         <p><strong>Scan local status</strong> checks files on your Mac using the last fetched Git information.
@@ -1506,6 +1512,7 @@
         <div class="toolbar">
           <div id="quickChips" class="chips" role="group" aria-label="Quick filters"></div>
           <div class="toolbar-right">
+            <button id="clearFilters" class="ghost hidden" type="button">Clear filters</button>
             <select id="sortSelect" class="select" aria-label="Sort repositories">
               <option value="pushed">Sort: last push</option>
               <option value="attention">Sort: attention</option>
@@ -1548,7 +1555,10 @@
             </div>
           </div>
           <div id="allGrid" class="grid"></div>
-          <div id="allEmpty" class="empty hidden">No repositories match the current filters.</div>
+          <div id="allEmpty" class="empty hidden">
+            No repositories match the current filters.
+            <button id="clearEmptyFilters" class="hidden" type="button">Clear filters</button>
+          </div>
         </section>
 
         <p class="footer-note" id="rateNote"></p>
@@ -1600,6 +1610,7 @@
 
     const QUICK_FILTERS = [
       { key: 'all', label: 'All', test: () => true },
+      { key: 'pinned', label: 'Pinned', test: (repo) => isPinned(repo.pinId) },
       { key: 'installed', label: 'On this computer', test: (repo) => Boolean(state.local.repos.get(repo.fullName)?.installed) },
       { key: 'attention', label: 'Needs attention', tone: 'warn', test: (repo) => repo.attention.score > 0 },
       { key: 'failing', label: 'Failing CI', tone: 'danger', test: (repo) => repo.workflow.status === 'failure' },
@@ -1626,6 +1637,7 @@
     const state = {
       token: '',
       viewer: null,
+      pins: new Set(),
       repos: [],
       owners: [],
       languages: [],
@@ -1644,13 +1656,14 @@
       fromCache: false,
       drawerRepo: null,
       server: { checked: false, online: false, openai: false, model: '', localRepos: false, projectInstall: false, csrfToken: '', platform: '' },
-      local: { root: '', gitAvailable: false, repos: new Map(), scanning: false, scanned: false, pending: new Set(), bulk: false, iconUrls: new Map() }
+      local: { root: '', gitAvailable: false, repos: new Map(), launchMessages: new Map(), scanning: false, scanned: false, pending: new Set(), bulk: false, iconUrls: new Map() }
     };
 
     const els = {};
     [
       'tokenPanel', 'dashboard', 'tokenForm', 'tokenInput', 'rememberToken', 'searchInput', 'ownerFilter', 'languageFilter',
       'connectionStatus', 'refreshButton', 'themeButton', 'forgetButton', 'lastUpdated', 'progress', 'progressLabel',
+      'clearFilters', 'clearEmptyFilters',
       'message', 'summary', 'languageMeta', 'languageBar', 'languageLegend', 'activityBars', 'topStarred', 'quickChips',
       'sortSelect', 'autoRefreshSelect', 'densityComfortable', 'densityCompact', 'attentionSection', 'attentionCountBadge',
       'attentionGrid', 'attentionEmpty', 'allTitle', 'allCountBadge', 'allSubtitle', 'allGrid', 'allEmpty', 'rateNote',
@@ -1728,6 +1741,8 @@
       });
       els.ownerFilter.addEventListener('change', () => { state.owner = els.ownerFilter.value; render(); });
       els.languageFilter.addEventListener('change', () => { state.language = els.languageFilter.value; render(); });
+      els.clearFilters.addEventListener('click', clearFilters);
+      els.clearEmptyFilters.addEventListener('click', clearFilters);
       els.sortSelect.addEventListener('change', () => { state.sort = els.sortSelect.value; saveSettings(); render(); });
       els.autoRefreshSelect.addEventListener('change', () => {
         state.autoRefresh = Number(els.autoRefreshSelect.value) || 0;
@@ -1741,6 +1756,7 @@
         const chip = event.target.closest('button[data-quick]');
         if (!chip) return;
         setQuick(chip.dataset.quick);
+        els.quickChips.querySelector(`[data-quick="${state.quick}"]`)?.focus({ preventScroll: true });
       });
       els.summary.addEventListener('click', (event) => {
         const tile = event.target.closest('button[data-quick]');
@@ -1794,6 +1810,16 @@
     }
 
     function handleCardActivation(event) {
+      const pin = event.target.closest('button[data-pin]');
+      if (pin) {
+        const id = pin.dataset.pin;
+        togglePin(id);
+        render();
+        const next = event.currentTarget.querySelector(`[data-pin="${CSS.escape(id)}"]`)
+          || els.quickChips.querySelector('[data-quick="pinned"]');
+        next?.focus({ preventScroll: true });
+        return;
+      }
       const openButton = event.target.closest('[data-open]');
       if (openButton) openDrawer(openButton.dataset.open);
       // Background clicks leave the card in place so the second click can install.
@@ -1807,6 +1833,26 @@
       event.preventDefault();
       const action = localPrimaryAction(state.local.repos.get(repo.fullName));
       return action ? runLocalAction(repo.fullName, action) : false;
+    }
+
+    function loadPins() {
+      state.pins = new Set();
+      if (!state.viewer) return;
+      try {
+        const ids = JSON.parse(localStorage.getItem('repoDashboard.pins.' + state.viewer.toLowerCase()) || '[]');
+        if (Array.isArray(ids)) state.pins = new Set(ids.filter((id) => typeof id === 'string'));
+      } catch { /* A damaged preference must not prevent loading the dashboard. */ }
+    }
+
+    function isPinned(id) { return state.pins.has(id); }
+
+    function togglePin(id) {
+      if (!state.viewer || !id) return;
+      if (isPinned(id)) state.pins.delete(id);
+      else state.pins.add(id);
+      try {
+        localStorage.setItem('repoDashboard.pins.' + state.viewer.toLowerCase(), JSON.stringify([...state.pins]));
+      } catch { showToast('Pin changed for this session. Browser storage is unavailable.'); }
     }
 
     function loadSettings() {
@@ -1864,6 +1910,22 @@
     function setQuick(key) {
       state.quick = QUICK_FILTERS.some((filter) => filter.key === key) ? key : 'all';
       render();
+    }
+
+    function resetFilterFields() {
+      state.query = '';
+      state.owner = 'all';
+      state.language = 'all';
+      state.quick = 'all';
+      els.searchInput.value = '';
+      els.ownerFilter.value = 'all';
+      els.languageFilter.value = 'all';
+    }
+
+    function clearFilters() {
+      resetFilterFields();
+      render();
+      els.searchInput.focus();
     }
 
     function scheduleAutoRefresh() {
@@ -1966,6 +2028,7 @@
               totalCount
               pageInfo { hasNextPage endCursor }
               nodes {
+                id
                 name
                 nameWithOwner
                 url
@@ -2024,7 +2087,10 @@
         page += 1;
         const data = await githubGraphql(query, { cursor, since });
         const connection = data.viewer.repositories;
-        state.viewer = data.viewer.login;
+        if (state.viewer !== data.viewer.login) {
+          state.viewer = data.viewer.login;
+          loadPins();
+        }
         if (data.rateLimit) state.rate.graphql = data.rateLimit;
         repos.push(...connection.nodes.filter(Boolean).map(normalizeRepo));
         const total = connection.totalCount || repos.length;
@@ -2045,6 +2111,7 @@
       }));
       return {
         id: repo.nameWithOwner,
+        pinId: repo.id,
         owner,
         name,
         fullName: repo.nameWithOwner,
@@ -2297,6 +2364,11 @@
       renderInsights(repos);
       renderChips(base);
 
+      const canClear = state.repos.length > 0 &&
+        (state.query !== '' || state.owner !== 'all' || state.language !== 'all' || state.quick !== 'all');
+      els.clearFilters.classList.toggle('hidden', !canClear);
+      els.clearEmptyFilters.classList.toggle('hidden', !canClear || repos.length > 0);
+
       const showAttention = state.quick === 'all';
       els.attentionSection.classList.toggle('hidden', !showAttention);
       if (showAttention) {
@@ -2421,8 +2493,8 @@
     function renderChips(base) {
       els.quickChips.innerHTML = QUICK_FILTERS.map((filter) => {
         const count = filter.key === 'all' ? base.length : base.filter(filter.test).length;
-        if (count === 0 && filter.key !== 'all' && state.quick !== filter.key) return '';
-        return `<button type="button" class="chip ${filter.tone || ''} ${state.quick === filter.key ? 'active' : ''}" data-quick="${filter.key}">${escapeHtml(filter.label)}<b>${count}</b></button>`;
+        if (count === 0 && !['all', 'pinned'].includes(filter.key) && state.quick !== filter.key) return '';
+        return `<button type="button" class="chip ${filter.tone || ''} ${state.quick === filter.key ? 'active' : ''}" data-quick="${filter.key}" aria-pressed="${state.quick === filter.key}">${escapeHtml(filter.label)}<b>${count}</b></button>`;
       }).join('');
     }
 
@@ -2436,6 +2508,8 @@
       els.attentionEmpty.classList.add('hidden');
       els.allGrid.innerHTML = skeleton;
       els.allEmpty.classList.add('hidden');
+      els.clearFilters.classList.add('hidden');
+      els.clearEmptyFilters.classList.add('hidden');
     }
 
     function renderGrid(container, repos, attentionGrid) {
@@ -2499,6 +2573,7 @@
                 </div>
               </div>
               <div class="card-flags">
+                ${repo.pinId ? `<button type="button" class="flag pin-button" data-pin="${escapeAttr(repo.pinId)}" aria-label="Pin ${escapeAttr(repo.fullName)}" aria-pressed="${isPinned(repo.pinId)}" title="${isPinned(repo.pinId) ? 'Unpin repository' : 'Pin repository'}">${icon('pin')}</button>` : ''}
                 <span class="flag" title="${repo.isPrivate ? 'Private' : 'Public'}">${icon(repo.isPrivate ? 'lock' : 'globe')}</span>
                 ${repo.isFork ? `<span class="flag" title="Fork">${icon('fork')}</span>` : ''}
                 ${repo.isTemplate ? `<span class="flag" title="Template">${icon('layers')}</span>` : ''}
@@ -2852,6 +2927,7 @@
       const openerLabels = state.server.platform === 'win32' ? ['Explorer', 'Command Prompt'] : ['Finder', 'Terminal'];
       const canLaunch = available && ['darwin', 'win32'].includes(state.server.platform) && repo?.installed && repo.state !== 'blocked' && state.server.projectInstall && repo.project?.ready && !busy;
       const appMessage = repo?.project?.message || (repo?.installed && !repo.project?.ready ? 'Source is downloaded. App setup has not completed.' : '');
+      const launchMessage = state.local.launchMessages.get(fullName);
       return `<div class="local-repo">
         <div class="local-state-row"><span class="badge ${tone}">${escapeHtml(label)}</span>
           ${kindBadge ? `<span class="badge info" title="Detected project type">${escapeHtml(kindBadge)}</span>` : ''}
@@ -2861,6 +2937,7 @@
         ${detail && repo?.path ? `<code class="local-path">${escapeHtml(repo.path)}</code>` : ''}
         ${detail && repo?.project?.launcherPath ? `<code class="local-path">${escapeHtml(repo.project.launcherPath)}</code>` : ''}
         ${appMessage ? `<p class="local-note">${escapeHtml(appMessage)}</p>` : ''}
+        ${launchMessage ? `<p class="local-note" role="status"><strong>Launch app</strong> · ${escapeHtml(launchMessage)}</p>` : ''}
         ${repo?.message && (detail || !allowed && repo.state !== 'not-installed') ? `<p class="local-note">${escapeHtml(repo.message)}</p>` : ''}
         <div class="local-buttons">
           ${button(action || 'install', actionLabel, action === 'launch' ? canLaunch : canManageApp && allowed, true)}
@@ -2972,6 +3049,7 @@
       if (action === 'install' && !canInstallLocal(local)) return false;
       if (action === 'launch' && !canLaunchLocal(local)) return false;
       state.local.pending.add(fullName);
+      if (action === 'launch') state.local.launchMessages.set(fullName, 'Starting…');
       const actionVerb = { clone: 'Downloading source for', update: 'Updating source for', install: 'Installing app and dependencies for', 'update-app': 'Updating app and dependencies for', launch: 'Launching', stash: 'Stashing local changes for', 'repair-lockfile': 'Repairing the lockfile for' }[action] || 'Opening';
       if (!bulk) els.localProgress.textContent = `${actionVerb} ${fullName}… Keep this window open until the result appears.`;
       renderLocalViews();
@@ -3002,9 +3080,12 @@
       try {
         const body = await localRequest('/api/local/action', { fullName, action });
         if (body.repo) state.local.repos.set(fullName, body.repo);
+        if (action === 'launch') state.local.launchMessages.set(fullName, body.message || 'Launcher opened.');
+        else if (['install', 'update-app'].includes(action)) state.local.launchMessages.delete(fullName);
         localResult(fullName, body.message || 'Done.');
         success = true;
       } catch (error) {
+        if (action === 'launch') state.local.launchMessages.set(fullName, error.message);
         localResult(fullName, error.message, false);
       } finally {
         if (logTimer) { clearInterval(logTimer); logTimer = null; await pollLog(); }
@@ -3258,6 +3339,7 @@
         if (!cached?.repos?.length) return;
         state.repos = cached.repos.filter((repo) => !repo.isArchived).map(decorateRepo);
         state.viewer = cached.viewer || null;
+        loadPins();
         state.rate = cached.rate || state.rate;
         state.updatedAt = cached.savedAt;
         state.fromCache = true;
@@ -3278,18 +3360,16 @@
       state.token = '';
       state.repos = [];
       state.local.repos.clear();
+      state.local.launchMessages.clear();
       state.local.scanned = false;
       els.localProgress.textContent = '';
       els.localResults.replaceChildren();
       state.owners = [];
       state.languages = [];
       state.viewer = null;
+      state.pins.clear();
       state.updatedAt = null;
-      els.searchInput.value = '';
-      state.query = '';
-      state.owner = 'all';
-      state.language = 'all';
-      state.quick = 'all';
+      resetFilterFields();
       closeDrawer();
       clearInterval(autoRefreshTimer);
       showTokenPanel();
