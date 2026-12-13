@@ -52,7 +52,7 @@ function checkout(fullName, state = 'ready', overrides = {}) {
   };
 }
 
-function harness(fetch, { protocol = 'http:' } = {}) {
+function harness(fetch, { protocol = 'http:', storage = new Map() } = {}) {
   const elements = new Map();
   const document = {
     getElementById: (id) => {
@@ -65,11 +65,17 @@ function harness(fetch, { protocol = 'http:' } = {}) {
   };
   const context = vm.createContext({
     document, fetch, location: { protocol },
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: (key) => storage.delete(key)
+    },
     window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
     console, setTimeout, clearTimeout, setInterval, clearInterval
   });
-  vm.runInContext(`${script}\nglobalThis.dashboardTest = { state, els, bindEvents, handleCardActivation, handleCardDoubleClick, localPrimaryAction, runLocalAction, updateInstalledRepos, stashDirtyAndUpdate, checkServer, renderLocalRepo, renderLocalPanel, readLocalStatus, cardIcon };`, context);
+  vm.runInContext(`${script}\nglobalThis.dashboardTest = { state, els, bindEvents, handleCardActivation, handleCardDoubleClick, localPrimaryAction, runLocalAction, updateInstalledRepos, stashDirtyAndUpdate, checkServer, renderLocalRepo, renderLocalPanel, readLocalStatus, cardIcon, normalizeRepo, decorateRepo, loadPins, togglePin, isPinned, setQuick };`, context);
   const api = context.dashboardTest;
+  api.els.sortSelect.options = [];
   api.state.server = { checked: true, online: true, localRepos: true, projectInstall: true, csrfToken: 'local-session-secret', platform: 'darwin', openai: false, model: '' };
   api.state.local.gitAvailable = true;
   api.state.local.scanned = true;
@@ -83,6 +89,69 @@ function harness(fetch, { protocol = 'http:' } = {}) {
   };
   return api;
 }
+
+function dashboardRepo(api, id, nameWithOwner) {
+  return api.decorateRepo(api.normalizeRepo({ id, nameWithOwner, url: `https://github.com/${nameWithOwner}` }));
+}
+
+test('the Pinned view remembers each viewer’s repositories by ID across reloads and renames', () => {
+  const storage = new Map();
+  const openDashboard = (login, name) => {
+    const api = harness(undefined, { storage });
+    api.state.viewer = login;
+    api.state.repos = [dashboardRepo(api, 'R_one', name), dashboardRepo(api, 'R_two', 'team/second')];
+    api.loadPins();
+    return api;
+  };
+  const first = openDashboard('Owner', 'team/first');
+  first.togglePin('R_one');
+  const other = openDashboard('other', 'team/first');
+  assert.equal(other.isPinned('R_one'), false);
+  other.togglePin('R_two');
+
+  const reopened = openDashboard('owner', 'team/renamed');
+  reopened.setQuick('pinned');
+  assert.equal(reopened.state.quick, 'pinned');
+  assert.equal(reopened.els.allCountBadge.textContent, 1);
+  assert.ok(reopened.els.allGrid.innerHTML.includes('data-repo="team/renamed"'));
+  assert.ok(!reopened.els.allGrid.innerHTML.includes('data-repo="team/second"'));
+  reopened.togglePin('R_one');
+  reopened.setQuick('pinned');
+  assert.equal(reopened.els.allGrid.innerHTML, '');
+  assert.equal(openDashboard('Owner', 'team/renamed').isPinned('R_one'), false);
+  assert.equal(openDashboard('other', 'team/renamed').isPinned('R_two'), true);
+});
+
+test('clearing filters from an empty result restores the collection and preserves display preferences', () => {
+  const api = harness();
+  api.state.repos = [dashboardRepo(api, 'R_one', 'team/first'), dashboardRepo(api, 'R_two', 'team/second')];
+  Object.assign(api.state, { query: 'absent', owner: 'team', language: 'Unknown', sort: 'name', density: 'compact' });
+  api.els.searchInput.value = 'absent';
+  api.els.ownerFilter.value = 'team';
+  api.els.languageFilter.value = 'Unknown';
+  let focused = false;
+  api.els.searchInput.focus = () => { focused = true; };
+  api.bindEvents();
+  api.setQuick('attention');
+  assert.equal(api.els.allGrid.innerHTML, '');
+  assert.equal(api.els.allEmpty.classList.contains('hidden'), false);
+  assert.equal(api.els.clearFilters.classList.contains('hidden'), false);
+  assert.equal(api.els.clearEmptyFilters.classList.contains('hidden'), false);
+  api.els.clearEmptyFilters.listeners.get('click')[0]();
+  assert.equal(api.state.quick, 'all');
+  assert.equal(api.state.query, '');
+  assert.equal(api.state.owner, 'all');
+  assert.equal(api.state.language, 'all');
+  assert.equal(api.els.searchInput.value, '');
+  assert.equal(api.els.ownerFilter.value, 'all');
+  assert.equal(api.els.languageFilter.value, 'all');
+  assert.equal(api.els.allCountBadge.textContent, 2);
+  assert.equal(api.els.clearFilters.classList.contains('hidden'), true);
+  assert.equal(api.els.allEmpty.classList.contains('hidden'), true);
+  assert.equal(api.state.sort, 'name');
+  assert.equal(api.state.density, 'compact');
+  assert.equal(focused, true);
+});
 
 test('a repeated clone request executes once and keeps the browser token out of local requests', async () => {
   const requests = [];

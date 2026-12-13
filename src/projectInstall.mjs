@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyPackageFailure, appendDiagnosticLog, writeDiagnosticLog } from './diagnostics.mjs';
 import { dashboardAppsRoot, dashboardProjectsRoot, isWindowsReservedName } from './platformPaths.mjs';
+import { findGodotExecutable } from './godotExecutable.mjs';
 
 const LOCKS = { npm: ['npm-shrinkwrap.json', 'package-lock.json'], pnpm: ['pnpm-lock.yaml'], yarn: ['yarn.lock'], bun: ['bun.lock', 'bun.lockb'] };
 const INPUTS = ['package.json', ...Object.values(LOCKS).flat(), '.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml', 'bunfig.toml',
@@ -74,6 +75,19 @@ function isElectronPackagingBuild(manifest) {
   return usesElectron && /^(?:electron-builder|electron-packager)(?:[ \t]+[a-z\d_./:=@-]+)*[ \t]*$/i.test(manifest.scripts.build.trim());
 }
 
+function hasGodotMainScene(settings) {
+  let section;
+  for (const line of settings.toString('utf8').split(/\r?\n/)) {
+    const header = /^\s*\[([^\]]+)\]/.exec(line);
+    if (header) section = header[1];
+    if (section === 'application') {
+      const value = /^\s*run\/main_scene\s*=\s*"([^"]*)"\s*(?:;.*)?$/.exec(line);
+      if (value?.[1].trim()) return true;
+    }
+  }
+  return false;
+}
+
 /** Read-only project detection. No repository-supplied commands run here. */
 export async function inspectProject(input, { env = process.env, platform = process.platform } = {}) {
   const { directory } = identity(input);
@@ -84,10 +98,13 @@ export async function inspectProject(input, { env = process.env, platform = proc
   const unsupported = (message, kind = 'unsupported') => ({ kind, supported: false, ready: false, fingerprint, message });
   if (!files.get('package.json')) {
     if (files.get('project.godot')) {
-      const godotPath = await findManagerPath('godot', { env, platform });
-      if (!godotPath) return unsupported('This is a Godot project. Install Godot 4.x and make sure its executable is on PATH, then choose Install locally again to create an editor launcher.', 'godot');
+      const godotPath = await findGodotExecutable({ env, platform });
+      if (!godotPath) return unsupported('Install Godot 4.x or set REPO_DASHBOARD_GODOT to the full path of its executable. Restart the dashboard and choose Install locally to set up this game.', 'godot');
+      if (!hasGodotMainScene(files.get('project.godot'))) {
+        return unsupported('This Godot project has no configured main scene. Open project.godot in the Godot editor, set Application → Run → Main Scene in Project Settings, then choose Install locally.', 'godot');
+      }
       return { kind: 'godot', supported: true, ready: false, godotPath, fingerprint,
-        message: 'Godot project detected. Install creates a launcher that opens it in the Godot editor.' };
+        message: 'Install locally to import the game resources and create a launcher for its main scene.' };
     }
     const pythonMarkers = ['requirements.txt', 'pyproject.toml', 'setup.py'].filter((name) => files.get(name));
     if (pythonMarkers.length) {
@@ -130,6 +147,32 @@ export async function inspectProject(input, { env = process.env, platform = proc
 export function withoutDashboardPort(env = process.env) {
   const { PORT: _dashboardPort, ...rest } = env;
   return rest;
+}
+
+// cmd's START can return zero even when the new console exits with an error.
+// Observe that console directly and leave long-running apps independent.
+export async function openWindowsLauncher(launcherPath, env, { hidden = false } = {}) {
+  const powershell = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$argsForCmd = '/d', '/c', ('.\\' + $env:REPO_DASHBOARD_LAUNCH_FILE)",
+    `$app = Start-Process -FilePath $env:ComSpec -ArgumentList $argsForCmd -WorkingDirectory (Get-Location).Path -WindowStyle ${hidden ? 'Hidden' : 'Normal'} -PassThru`,
+    "if ($app.WaitForExit(4000)) { $app.ExitCode } else { 'started' }"
+  ].join('; ');
+  let result;
+  try {
+    result = await runBounded(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      cwd: path.dirname(launcherPath), env: { ...env, REPO_DASHBOARD_LAUNCH_FILE: path.basename(launcherPath) },
+      platform: 'win32', timeoutMs: 15_000, windowsHide: true
+    });
+  } catch {
+    throw new ProjectInstallError('Windows could not open the launcher. Run the .bat file shown in Details from Command Prompt.', 502);
+  }
+  const outcome = result.output.trim();
+  if (outcome === 'started') return 'started';
+  if (outcome === '0') return 'finished';
+  const detail = /^-?\d+$/.test(outcome) ? ` (exit code ${outcome})` : '';
+  throw new ProjectInstallError(`The launcher stopped during startup${detail}. Run the .bat file shown in Details from Command Prompt to see the app output.`, 502);
 }
 
 /** Quote one argv element for cmd.exe (CommandLineToArgvW rules). */
@@ -180,21 +223,29 @@ export function buildLauncher({ platform = process.platform, nodePath, scriptPat
     + `exec ${shellQuote(nodePath)} ${shellQuote(scriptPath)} ${shellQuote(recordPath)}\n`;
 }
 
-/** Build the double-clickable launcher for a Godot project: opens the project
- * in the Godot editor. Embeds LAUNCHER_MARKER so describe() can verify it. */
+/** Start the configured main scene. Passing project.godot itself opens the editor. */
 export function buildGodotLauncher({ platform = process.platform, godotPath, directory }) {
   if (platform === 'win32') {
+    const quote = (value) => `"${value.replaceAll('%', '%%')}"`;
     return '@echo off\r\n'
       + `rem ${LAUNCHER_MARKER}`
-      + `${windowsQuote(godotPath)} --editor --path ${windowsQuote(directory)}\r\n`;
+      + 'setlocal DisableDelayedExpansion\r\n'
+      + `${quote(godotPath)} --path ${quote(directory)}\r\n`;
   }
   return '#!/bin/bash\n' + LAUNCHER_MARKER
-    + `exec ${shellQuote(godotPath)} --editor --path ${shellQuote(directory)}\n`;
+    + `exec ${shellQuote(godotPath)} --path ${shellQuote(directory)}\n`;
+}
+
+// Match the exact launcher produced by earlier installations before replacing it.
+function legacyGodotLauncher(platform, godotPath, directory) {
+  return platform === 'win32'
+    ? `@echo off\r\nrem ${LAUNCHER_MARKER}${windowsQuote(godotPath)} --editor --path ${windowsQuote(directory)}\r\n`
+    : `#!/bin/bash\n${LAUNCHER_MARKER}exec ${shellQuote(godotPath)} --editor --path ${shellQuote(directory)}\n`;
 }
 
 /** Bounded subprocess with process-group cancellation; logs never go to HTTP errors.
  * onData receives each raw output chunk as it arrives for live log streaming. */
-function runBounded(file, args, { cwd, env, timeoutMs, platform = process.platform, maxBytes = 2 * 1024 * 1024, onData } = {}) {
+function runBounded(file, args, { cwd, env, timeoutMs, platform = process.platform, maxBytes = 2 * 1024 * 1024, onData, windowsHide } = {}) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -205,7 +256,7 @@ function runBounded(file, args, { cwd, env, timeoutMs, platform = process.platfo
     // cmd.exe does not understand Node's default \" argument escaping; pass the
     // already-quoted command line through unchanged.
     const windowsVerbatimArguments = platform === 'win32' && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(spawnFile);
-    const child = spawn(spawnFile, spawnArgs, { cwd, env, shell: false, windowsVerbatimArguments, detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(spawnFile, spawnArgs, { cwd, env, shell: false, windowsHide, windowsVerbatimArguments, detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     const kill = () => {
       try { if (platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); }
       catch { try { child.kill('SIGKILL'); } catch { /* Process already exited. */ } }
@@ -302,7 +353,17 @@ export function createProjectInstaller({
     return { ...publicFields, ready, ...(project.supported ? { launcherPath } : {}) };
   }
 
-  async function describe(input) {
+  async function importGodotResources({ directory, fullName, godotPath }) {
+    try {
+      await runBounded(godotPath, ['--headless', '--path', directory, '--import'], { cwd: directory, env: childEnv, timeoutMs, platform });
+    } catch (error) {
+      const log = await writeDiagnosticLog({ root: stateRoot, fullName, kind: 'install',
+        content: `Godot resource import failed.\n${error.output || error.message}` }).catch(() => null);
+      throw new ProjectInstallError(`Godot could not import the game's resources. ${log ? `Check ${log} for details.` : 'Check the project in the Godot editor.'}`, 502);
+    }
+  }
+
+  async function describe(input, forLaunch = false) {
     const { directory, fullName } = identity(input);
     let project;
     try { project = await inspectProject({ directory, fullName }, { env, platform }); }
@@ -314,11 +375,31 @@ export function createProjectInstaller({
     let ready = saved?.version === 1 && saved.directory === directory && saved.fullName === fullName && saved.fingerprint === project.fingerprint
       && saved.kind === project.kind && saved.script === project.script && saved.manager === project.manager
       && saved.godotPath === project.godotPath;
-    if (ready) ready = (await readFile(launcherPath, 'utf8').catch(() => '')).includes(LAUNCHER_MARKER);
+    let readyMessage = 'App installed locally. Double-click its launcher or choose Launch app.';
+    if (ready) {
+      const launcher = await readFile(launcherPath, 'utf8').catch(() => '');
+      if (project.kind === 'godot') {
+        const current = buildGodotLauncher({ platform, godotPath: project.godotPath, directory });
+        const legacy = launcher === legacyGodotLauncher(platform, project.godotPath, directory);
+        ready = launcher === current || legacy;
+        if (legacy) readyMessage = 'Choose Launch app to upgrade this editor launcher and play the game.';
+        if (forLaunch && ready) {
+          if (legacy || !await exists(path.join(directory, '.godot'))) {
+            await importGodotResources({ directory, fullName, godotPath: project.godotPath });
+          }
+          if (legacy) {
+            await outputDirectory(launchersRoot, path.dirname(launcherPath));
+            await atomicWrite(launcherPath, current, 0o700);
+          }
+        }
+      } else {
+        ready = launcher.includes(LAUNCHER_MARKER);
+      }
+    }
     if (ready && project.kind === 'node' && project.hasDependencies) {
       ready = await exists(path.join(directory, 'node_modules')) || (project.manager === 'yarn' && await exists(path.join(directory, '.pnp.cjs')));
     }
-    return { ...descriptor(project, launcherPath, Boolean(ready)), message: ready ? 'App installed locally. Double-click its launcher or choose Launch app.'
+    return { ...descriptor(project, launcherPath, Boolean(ready)), message: ready ? readyMessage
       : saved ? 'Project setup changed or installed files are missing. Choose Install locally to refresh dependencies and the launcher.' : project.message };
   }
 
@@ -338,6 +419,7 @@ export function createProjectInstaller({
       // Invalidate a previous success before running a possibly failing repair.
       await rm(recordPath, { force: true });
       let managerPath;
+      if (project.kind === 'godot') await importGodotResources({ directory, fullName, godotPath: project.godotPath });
       if (project.kind === 'node') {
         managerPath = await findManager(project.manager);
         let args;
@@ -388,9 +470,7 @@ export function createProjectInstaller({
           scriptPath: path.join(runtimeRoot, 'scripts', 'project-launcher.mjs'), recordPath });
       await atomicWrite(launcherPath, launcher, 0o700);
       await atomicWrite(recordPath, `${JSON.stringify(record, null, 2)}\n`, 0o600);
-      const installedMessage = project.kind === 'godot'
-        ? `Installed ${fullName} locally. Double-click ${launcherPath} to open it in the Godot editor.`
-        : `Installed ${fullName} locally. Double-click ${launcherPath} to run it.`;
+      const installedMessage = `Installed ${fullName} locally. Double-click ${launcherPath} to run it.`;
       return { ...await describe({ directory, fullName }), message: installedMessage };
     } finally { pending.delete(key); }
   }
@@ -440,18 +520,19 @@ export function createProjectInstaller({
   }
 
   async function launch(input) {
-    const project = await describe(input);
+    const project = await describe(input, true);
     if (!project.ready) throw new ProjectInstallError(project.message);
     if (childEnv.REPO_DASHBOARD_NO_OPEN !== '1') {
       if (platform === 'darwin') {
         try { await runBounded('/usr/bin/open', ['-a', 'Terminal', project.launcherPath], { env: childEnv, timeoutMs: 10_000, platform }); }
         catch { throw new ProjectInstallError('macOS could not open the app launcher. Double-click its .command file in Finder.', 502); }
       } else if (platform === 'win32') {
-        // `start` detaches the launcher into its own console window instead of
-        // holding this request open until the app exits.
-        const comspec = childEnv.ComSpec || process.env.ComSpec || 'cmd.exe';
-        try { await runBounded(comspec, ['/d', '/s', '/c', `start "" ${windowsQuote(project.launcherPath)}`], { env: childEnv, timeoutMs: 10_000, platform }); }
-        catch { throw new ProjectInstallError('Windows could not open the app launcher. Double-click its .bat file in Explorer.', 502); }
+        const launchEnv = withoutDashboardPort(env);
+        delete launchEnv.ELECTRON_RUN_AS_NODE;
+        const outcome = await openWindowsLauncher(project.launcherPath, launchEnv);
+        return { ...project, message: outcome === 'finished'
+          ? 'The launcher finished successfully. Check the app window or browser.'
+          : 'The launcher is running. Startup output is in the app’s Command Prompt window.' };
       } else {
         throw new ProjectInstallError('Launch app is available when this dashboard runs on macOS or Windows.', 400);
       }

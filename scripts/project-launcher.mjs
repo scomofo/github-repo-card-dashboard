@@ -4,33 +4,67 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectProject, spawnTarget, windowsQuote, withoutDashboardPort } from '../src/projectInstall.mjs';
+import { stripVTControlCharacters } from 'node:util';
+import { inspectProject, spawnTarget, withoutDashboardPort } from '../src/projectInstall.mjs';
 
-function openBrowser(url) {
+export function openBrowser(url, { platform = process.platform, start = spawn } = {}) {
   if (process.env.REPO_DASHBOARD_NO_OPEN === '1') return;
-  if (process.platform === 'darwin') {
-    const child = spawn('/usr/bin/open', [url], { stdio: 'ignore', shell: false });
-    child.on('error', () => console.log(`Open ${url} in your browser.`));
-    return;
-  }
-  if (process.platform === 'win32') {
-    // start's first quoted argument is the window title; the URL follows it.
-    // cmd.exe does not understand Node's default \" argument escaping, so pass
-    // the already-quoted command line through unchanged.
-    const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `start "" ${windowsQuote(url)}`], { stdio: 'ignore', shell: false, windowsHide: true, windowsVerbatimArguments: true });
-    child.on('error', () => console.log(`Open ${url} in your browser.`));
-  }
+  if (!['darwin', 'win32'].includes(platform)) return;
+  const windows = platform === 'win32';
+  const file = windows ? path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe') : '/usr/bin/open';
+  const args = windows ? ['url.dll,FileProtocolHandler', url] : [url];
+  const child = start(file, args, { stdio: 'ignore', shell: false, windowsHide: true });
+  child.on('error', () => console.log(`Open ${url} in your browser.`));
 }
 
 export function loopbackUrl(text) {
-  const clean = text.replace(/\x1b\[[0-9;]*m/g, '');
-  for (const raw of clean.match(/https?:\/\/[^\s<>"']+/g) || []) {
+  const clean = stripVTControlCharacters(text);
+  for (const match of clean.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
     try {
-      const parsed = new URL(raw);
-      if (['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) && !parsed.username && !parsed.password) return parsed.href;
+      const raw = match[0];
+      const wrapped = clean[match.index - 1] === '(' && raw.endsWith(')');
+      const parsed = new URL(wrapped ? raw.slice(0, -1) : raw);
+      if (parsed.username || parsed.password) continue;
+      if (parsed.hostname === '0.0.0.0') parsed.hostname = '127.0.0.1';
+      if (parsed.hostname === '[::]') parsed.hostname = '[::1]';
+      if (['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) return parsed.href;
     } catch { /* Incomplete URL in a stream chunk. */ }
   }
   return null;
+}
+
+// A delimiter ends an address immediately. Some servers leave the cursor at
+// the end of their startup URL, so allow an unterminated token to settle.
+export function watchProjectUrls(streams, open, settleMs = 1000) {
+  let opened = false;
+  const openOnce = (url) => {
+    if (!url || opened) return;
+    opened = true;
+    open(url);
+  };
+  for (const stream of streams) {
+    let tail = '';
+    let timer;
+    stream.setEncoding('utf8');
+    stream.on('data', (text) => {
+      clearTimeout(timer);
+      if (opened) return;
+      const tokens = text.split(/[\s<>"']+/);
+      if (tail === null && tokens.length === 1) return;
+      tokens[0] = tail === null ? '' : tail + tokens[0];
+      tail = tokens.pop();
+      openOnce(loopbackUrl(tokens.join(' ')));
+      // Ignore overlong tokens until their delimiter rather than parsing
+      // a suffix as a new address.
+      if (tail.length > 8192) tail = null;
+      const pending = !opened && tail && loopbackUrl(tail);
+      if (pending) timer = setTimeout(() => openOnce(pending), settleMs);
+    });
+    stream.once('end', () => {
+      clearTimeout(timer);
+      if (tail) openOnce(loopbackUrl(tail));
+    });
+  }
 }
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.wasm': 'application/wasm', '.woff2': 'font/woff2', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.mp4': 'video/mp4' };
@@ -88,21 +122,9 @@ export async function launchProject(recordPath) {
   const windowsVerbatimArguments = process.platform === 'win32' && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(spawnFile);
   const child = spawn(spawnFile, spawnArgs, { cwd: saved.directory, shell: false, detached: process.platform !== 'win32', windowsVerbatimArguments,
     env: { ...withoutDashboardPort(), NODE_ENV: 'development', HOST: '127.0.0.1', BROWSER: 'none' }, stdio: ['inherit', 'pipe', 'pipe'] });
-  let opened = false;
-  let buffer = '';
-  const collect = (target, chunk) => {
-    target.write(chunk);
-    if (!opened) {
-      buffer = `${buffer}${chunk.toString()}`.slice(-8192);
-      // Wait for a completed line so a split chunk such as "localhost:51"
-      // cannot open the browser before the remaining port digits arrive.
-      const completed = buffer.slice(0, buffer.lastIndexOf('\n') + 1);
-      const url = loopbackUrl(completed);
-      if (url) { opened = true; openBrowser(url); }
-    }
-  };
-  child.stdout.on('data', (chunk) => collect(process.stdout, chunk));
-  child.stderr.on('data', (chunk) => collect(process.stderr, chunk));
+  child.stdout.pipe(process.stdout, { end: false });
+  child.stderr.pipe(process.stderr, { end: false });
+  watchProjectUrls([child.stdout, child.stderr], openBrowser);
   const stop = (signal) => {
     try { if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal); else child.kill(signal); } catch { /* Already stopped. */ }
   };
