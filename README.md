@@ -2,7 +2,7 @@
 
 A local repository dashboard for macOS and Windows: double-click a repository card to install it on your computer, including supported project dependencies and a launcher. Double-click an installed card to update its code and dependencies. Repository activity, failing CI, reviews, and issues stay together in the same view.
 
-The dashboard is a launcher for a browser interface backed by a local Node.js server. Node.js and Git are prerequisites; they are not bundled. Automatic project setup supports Node.js apps with a root `package.json` and a `dev` or `start` script, Godot projects with a `project.godot` (the launcher opens the Godot editor), plus static sites with a root `index.html`. Other repositories are downloaded locally with guidance for manual setup.
+The dashboard is a browser interface backed by a local Node.js server. It requires Node.js and Git. Automatic setup supports Node.js apps with a root `package.json` and a `dev` or `start` script, Godot games with a root `project.godot` and a main scene, and static sites with a root `index.html`. Other repositories are downloaded locally with guidance for manual setup.
 
 ## Install on macOS
 
@@ -53,7 +53,9 @@ Choose **Details** to inspect a repository without installing or updating it. Th
 
 For Node.js apps, setup selects the project's package manager from its declaration or lockfile and uses its `dev` script when available, otherwise `start`. When a project has `start` and `build` but no `dev` script, installation also runs its build. Standalone Electron packaging commands are skipped: running an Electron app from source does not need an installer package, and a platform-specific packaging target must not run during setup on another platform. Compilation followed by packaging is still treated as a build. The selected package manager must already be installed; modern Yarn projects need a committed `yarn.lock`. Setup does not install global runtimes or configure API keys, databases, environment files, or other external services.
 
-For Godot projects, installation creates a launcher that opens the project in the Godot editor. Godot 4.x must already be installed with its executable on `PATH`. Python projects are detected and reported with setup guidance, but their environments are not created automatically.
+For Godot 4 games, **Install locally** imports project resources and **Launch app** plays the configured main scene. If a project has no main scene, open it in the editor and choose one under **Project Settings → Application → Run → Main Scene**. The dashboard checks `PATH`, standard macOS app locations, and previously used portable Windows releases in Downloads. To select a specific engine, set `REPO_DASHBOARD_GODOT` to its full executable path before starting the dashboard. Older dashboard-generated Godot editor launchers upgrade on the next **Launch app**. Python projects show manual setup guidance.
+
+Launch feedback appears on the repository card. On Windows, the dashboard watches for an early exit and shows the exit code if startup fails. Open **Details** for the launcher path and run that file from Command Prompt to read the app's output.
 
 Static sites run through a local server. A build-free site can also have a `package.json` used only for tests, linting, or formatting; those development dependencies are not installed for its browser launcher. Projects needing compilation, runtime packages, or custom setup still require a supported launch script. Unsupported projects keep their downloaded code and show a manual-setup message instead of being marked ready to launch.
 
@@ -102,6 +104,8 @@ npm --version
 
 **Finding things**
 - Search across name, owner, description, language, branch, topics, license, CI state and activity (multi-word search matches all terms).
+- Use the bookmark button on a card, then choose **Pinned** to see those repositories. Pins stay in this browser for the connected account.
+- **Clear filters** resets the search, owner, language and quick filter and keeps your sort and card density.
 - Owner and language filters, quick-filter chips (needs attention, failing CI, review needed, open PRs/issues, active this week, stale, private, forks, archived) and eight sort orders.
 - Cards / compact density toggle.
 
