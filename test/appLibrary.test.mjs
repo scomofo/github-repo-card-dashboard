@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -84,6 +84,144 @@ test('a standalone project folder launches without Git or installation and stays
   await library.request({ action: 'unlink', id: linkedApp.id });
   assert.equal(await readFile(html, 'utf8'), '<title>Local site</title>');
   assert.deepEqual((await library.request({ action: 'list' })).apps, []);
+});
+
+test('linked folder repair, reveal and editor actions use only the selected project and serialize link changes', async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.root, 'project');
+  await mkdir(directory);
+  await writeFile(path.join(directory, 'index.html'), 'site');
+  f.selections.push(directory);
+  const { linkedApp: { id } } = await f.library.request({ action: 'link-folder' });
+  const calls = [];
+  let running = true, unlock, entered;
+  const wait = new Promise(resolve => { unlock = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const library = f.reload({
+    processManager: { isRunning: (key, cwd) => running && cwd === directory && key === 'linked/' + id },
+    installer: { ...f.installer,
+      repairDependencies: async input => {
+        calls.push(input);
+        entered();
+        await wait;
+        return { message: 'repaired', private: 'hidden' };
+      },
+      repairLockfile: async input => { calls.push(input); return { message: 'lockfile' }; }
+    },
+    openFolder: async (folder, context) => {
+      assert.equal(context.env.OPENAI_API_KEY, undefined);
+      calls.push(folder);
+    }
+  });
+  const request = action => library.request({ action, id, target: '/other', fullName: 'team/external', command: 'ignored' });
+  await request('show-folder');
+  await assert.rejects(request('edit-manifest'), { statusCode: 404 });
+  await assert.rejects(request('repair-dependencies'), /Stop/);
+  await assert.rejects(request('repair-lockfile'), /Stop/);
+  running = false;
+  assert.match((await request('repair-lockfile')).message, /Repaired the lockfile/);
+  const pending = request('repair-dependencies');
+  await started;
+  try {
+    await assert.rejects(request('unlink'), /Stop/);
+    for (const action of ['launch-linked', 'repair-dependencies', 'edit-config', 'repair-lockfile']) {
+      await assert.rejects(request(action), /other operation/);
+    }
+  } finally { unlock(); }
+  assert.deepEqual(await pending, { message: 'repaired' });
+  await rename(directory, directory + '-moved');
+  const bundle = path.join(f.root, 'Native.app');
+  await mkdir(bundle);
+  f.selections.push(bundle);
+  const { linkedApp } = await library.request({ action: 'link-app' });
+  for (const action of ['show-folder', 'edit-config', 'edit-manifest', 'repair-dependencies', 'repair-lockfile']) {
+    await assert.rejects(request(action), /unavailable/);
+    await assert.rejects(library.request({ id: linkedApp.id, action }), { statusCode: 400 });
+    await assert.rejects(library.request({ action, id: '../anything' }), /no longer exists/);
+  }
+  const project = { fullName: 'linked/' + id, directory };
+  assert.deepEqual(calls, [directory, project, project]);
+});
+
+test('a renamed standalone app is suggested by file identity and repaired only after confirmation', async t => {
+  const f = await fixture(t, 'win32');
+  const target = path.join(f.root, 'editor.exe');
+  const moved = path.join(f.root, 'renamed.exe');
+  await writeFile(target, 'test');
+  f.selections.push(target);
+  const { linkedApp } = await f.library.request({ action: 'link-app' });
+  const { id } = linkedApp;
+  await rename(target, moved);
+  const library = f.reload();
+  const { repairs } = await library.request({ action: 'repairs', id });
+  assert.equal(repairs.length, 1);
+  assert.equal(repairs[0].id, id);
+  assert.equal(repairs[0].suggestions.length, 1);
+  const [choice] = repairs[0].suggestions;
+  assert.equal(choice.target, moved);
+  assert.deepEqual((await library.request({ action: 'list' })).apps, [{ ...linkedApp, missing: true }]);
+  await assert.rejects(library.request({ action: 'repair', id, suggestionId: 'unknown', target: moved }), { statusCode: 409 });
+  const saved = await library.request({ action: 'repair', id, suggestionId: choice.id, fullName: 'owner/other', target });
+  assert.equal(saved.linkedApp.id, id);
+  assert.equal(saved.linkedApp.fullName, null);
+  assert.equal(saved.linkedApp.target, moved);
+  assert.equal(saved.linkedApp.locator, undefined);
+  assert.deepEqual((await f.reload().request({ action: 'list' })).apps, [saved.linkedApp]);
+  assert.deepEqual((await library.request({ action: 'repairs' })).repairs, []);
+  assert.deepEqual(f.opened, []);
+  await library.request({ action: 'launch-linked', id });
+  assert.equal(f.opened[0].target, moved);
+});
+
+test('repairing a moved repository folder preserves the card, profile ID and linked doctor target', async t => {
+  const f = await fixture(t);
+  const fullName = 'team/demo';
+  const target = path.join(f.root, 'demo');
+  const moved = path.join(f.root, 'Projects', 'Demo');
+  await mkdir(target);
+  await writeFile(path.join(target, 'index.html'), 'test');
+  f.selections.push(target);
+  const { linkedApp: { id } } = await f.library.request({ action: 'link-folder', fullName });
+  await rm(target, { recursive: true });
+  await mkdir(moved, { recursive: true });
+  await writeFile(path.join(moved, 'index.html'), 'test');
+  assert.equal((await f.library.attach([{ fullName }]))[0].linkedApp.missing, true);
+  await assert.rejects(f.library.request({ action: 'doctor', id }), /Repair its link/);
+  const { repairs: [group] } = await f.library.request({ action: 'repairs' });
+  assert.equal(group.suggestions.length, 1);
+  assert.equal(group.suggestions[0].target, moved);
+  const repaired = await f.library.request({ action: 'repair', id, suggestionId: group.suggestions[0].id });
+  assert.equal(repaired.fullName, fullName);
+  assert.equal(repaired.linkedApp.id, id);
+  assert.deepEqual((await f.reload().attach([{ fullName }]))[0].linkedApp, repaired.linkedApp);
+  assert.equal((await f.library.request({ action: 'doctor', id, directory: target })).kind, 'static');
+});
+
+test('replaced candidates and recovered originals invalidate repairs. A picker can reselect a standalone link', async t => {
+  const f = await fixture(t);
+  const target = path.join(f.root, 'launch.command');
+  const moved = path.join(f.root, 'Applications', 'launch.command');
+  await writeFile(target, 'test');
+  f.selections.push(target, '', moved);
+  const { linkedApp: { id } } = await f.library.request({ action: 'link-app' });
+  await mkdir(path.dirname(moved));
+  await rename(target, moved);
+  const suggest = async () => (await f.library.request({ action: 'repairs', id })).repairs[0].suggestions[0].id;
+  const repair = suggestionId => f.library.request({ action: 'repair', id, suggestionId });
+  const stale = await suggest();
+  await writeFile(moved, 'changed');
+  await assert.rejects(repair(stale), /changed/);
+  const current = await suggest();
+  await writeFile(target, 'recovered');
+  await assert.rejects(repair(current), /changed/);
+  assert.ok((await f.library.request({ action: 'relink', id })).cancelled);
+  assert.equal((await f.library.request({ action: 'list' })).apps[0].target, target);
+  const { linkedApp } = await f.library.request({ action: 'relink', id, fullName: 'team/new' });
+  assert.equal(linkedApp.target, moved);
+  assert.equal(linkedApp.id, id);
+  assert.equal(linkedApp.fullName, null);
+  await assert.rejects(f.library.request({ action: 'doctor', id }), { statusCode: 400 });
+  assert.deepEqual(f.opened, []);
 });
 
 test('cancelled and unsupported selections preserve the existing link', async (t) => {
@@ -205,6 +343,17 @@ test('My apps remembers a manually launched checkout without managing it, dedupl
   await f.installer.install({ directory, fullName });
   assert.deepEqual((await library.request({ action: 'list' })).apps, [{ kind: 'checkout', name: fullName, fullName, modes: ['auto'] }]);
   assert.deepEqual((await other.request({ action: 'list' })).apps, []);
+  const moved = path.join(f.root, 'renamed');
+  await rename(directory, moved);
+  const recovery = f.reload({ repoRoot });
+  const missing = (await recovery.request({ action: 'list' })).apps[0];
+  assert.equal(missing.missing, true);
+  f.selections.push(moved);
+  const located = await recovery.request({ action: 'locate-checkout', fullName });
+  assert.equal(located.linkedApp.target, moved);
+  assert.equal(located.linkedApp.fullName, fullName);
+  assert.deepEqual((await recovery.request({ action: 'list' })).apps, [located.linkedApp]);
+  await assert.rejects(recovery.request({ action: 'locate-checkout', fullName }), /already linked/);
 });
 
 for (const platform of ['darwin', 'win32']) {

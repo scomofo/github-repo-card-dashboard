@@ -52,11 +52,6 @@ if ! command -v node >/dev/null 2>&1 || ! node -e 'process.exit(Number(process.v
   printf 'Install Node.js 20 or newer from https://nodejs.org/ (choose LTS), then double-click this installer again.\n' >&2
   exit 1
 fi
-if ! git --version >/dev/null 2>&1; then
-  printf 'Git is required. In Terminal, run xcode-select --install and finish installing the Command Line Tools. Then double-click this installer again.\n' >&2
-  exit 1
-fi
-
 mkdir -p "$support_dir" "$applications_dir"
 if [ -L "$runtime_dir" ] || [ -L "$app_path" ]; then
   printf 'The destination is a symbolic link. Move or rename it before installing: %s or %s\n' "$runtime_dir" "$app_path" >&2

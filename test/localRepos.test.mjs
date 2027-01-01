@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -63,6 +63,152 @@ test('clones into owner/repo and safely fast-forwards; status never fetches', as
   assert.equal(updated.repo.state, 'ready');
   assert.equal(await git(f.checkout, 'rev-parse', 'HEAD'), await git(f.seed, 'rev-parse', 'HEAD'));
   assert.equal((await readFile(path.join(f.checkout, 'README.md'), 'utf8')).replaceAll('\r\n', '\n'), 'next version\n');
+});
+
+test('rollback survives restart and a no-op update, only restores a clean matching branch and leaves other files untouched', async t => {
+  const f = await fixture(t);
+  await f.clone();
+  const previous = await git(f.checkout, 'rev-parse', 'HEAD');
+  await f.push();
+  const current = await git(f.seed, 'rev-parse', 'HEAD');
+  const result = await f.manager.runAction({ action: 'update', fullName });
+  assert.deepEqual(result.repo.rollback, { from: current, to: previous, branch: 'main', managed: false });
+  await f.manager.runAction({ action: 'update', fullName });
+  const manager = createLocalRepoManager(f.options);
+  const restore = (from = current, to = previous) => manager.runAction({ fullName, action: 'rollback', from, to });
+  await assert.rejects(restore('old-version', previous), /rollback point changed/);
+  await assert.rejects(restore(current, 'not-a-ref'), /rollback point changed/);
+  await assert.rejects(manager.runAction({ fullName, action: 'rollback', from: current }), /rollback point changed/);
+  await git(f.checkout, 'checkout', '-b', 'other', '--track', 'origin/main');
+  await assert.rejects(restore(), /No rollback point/);
+  await git(f.checkout, 'checkout', 'main');
+  const draft = path.join(f.checkout, 'draft');
+  await writeFile(draft, 'important');
+  await assert.rejects(restore(), /untracked/);
+  await git(f.checkout, 'add', 'draft');
+  await assert.rejects(restore(), /Local changes/);
+  await git(f.checkout, 'commit', '-m', 'User changes');
+  await assert.rejects(restore(), /No rollback point/);
+  assert.equal(await readFile(draft, 'utf8'), 'important');
+  await git(f.checkout, 'branch', 'saved-work');
+  await git(f.checkout, 'checkout', 'other');
+  await git(f.checkout, 'branch', '-f', 'main', current);
+  await git(f.checkout, 'checkout', 'main');
+  await mkdir(path.join(f.checkout, '.git/info'), { recursive: true });
+  await writeFile(path.join(f.checkout, '.git/info/exclude'), '/draft\n');
+  await writeFile(draft, 'unrelated work');
+  const busy = createLocalRepoManager({ ...f.options, processManager: { isRunning: (name, cwd) => name === fullName && cwd === f.checkout } });
+  await assert.rejects(busy.runAction({ fullName, action: 'rollback' }), /Stop/);
+  assert.equal(await git(f.checkout, 'rev-parse', 'HEAD'), current);
+  const { repo } = await restore();
+  assert.equal(repo.rollback, null);
+  assert.equal(repo.behind, 1);
+  assert.equal(await git(f.checkout, 'rev-parse', 'HEAD'), previous);
+  assert.equal(await git(f.checkout, 'rev-parse', 'origin/main'), current);
+  assert.equal(await git(f.checkout, 'show', 'saved-work:draft'), 'important');
+  assert.equal(await readFile(draft, 'utf8'), 'unrelated work');
+  await assert.rejects(restore(), /No rollback point/);
+});
+
+test('rollback does not replace ignored work when the prior commit restores a removed path', async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.seed, 'custom.json'), 'tracked');
+  await git(f.seed, 'add', 'custom.json');
+  await f.push('track custom file');
+  await f.clone();
+  await git(f.seed, 'rm', 'custom.json');
+  await writeFile(path.join(f.seed, '.gitignore'), '/custom.json\n');
+  await git(f.seed, 'add', '.gitignore');
+  await f.push('ignore custom file');
+  await f.manager.runAction({ action: 'update', fullName });
+  const file = path.join(f.checkout, 'custom.json');
+  await writeFile(file, 'do not replace');
+  await assert.rejects(f.manager.runAction({ action: 'rollback', fullName }));
+  assert.equal(await readFile(file, 'utf8'), 'do not replace');
+  assert.ok((await f.status()).rollback);
+});
+
+test('rollback protects tracked work hidden by local index flags', async t => {
+  const f = await fixture(t);
+  await f.clone();
+  await f.push();
+  await f.manager.runAction({ action: 'update', fullName });
+  await git(f.checkout, 'update-index', '--assume-unchanged', 'README.md');
+  const file = path.join(f.checkout, 'README.md');
+  await writeFile(file, 'private work');
+  await assert.rejects(f.manager.runAction({ action: 'rollback', fullName }));
+  assert.equal(await readFile(file, 'utf8'), 'private work');
+});
+
+test('storage only moves selected ignored generated folders, protects tracked data and refuses running apps', async t => {
+  const f = await fixture(t);
+  await mkdir(path.join(f.seed, 'dist'));
+  await writeFile(path.join(f.seed, 'dist', 'source'), 'tracked');
+  await git(f.seed, 'add', 'dist');
+  await writeFile(path.join(f.seed, '.gitignore'), '/dist/\n/node_modules/\n/.cache/\n/.next/\n/.turbo/\n');
+  await git(f.seed, 'add', '.gitignore');
+  await f.push('storage test');
+  await f.clone();
+  for (const name of ['node_modules', '.cache', 'build', '.next']) {
+    await mkdir(path.join(f.checkout, name));
+    await writeFile(path.join(f.checkout, name, 'data'), 'bytes');
+  }
+  await mkdir(path.join(f.checkout, '.next', '.git'));
+  await git(f.checkout, 'init', '--bare', '.turbo');
+  const moved = [];
+  let running = false;
+  const manager = createLocalRepoManager({ ...f.options, processManager: { isRunning: () => running },
+    trash: async folder => {
+      moved.push(path.basename(folder));
+      await rename(folder, path.join(f.temp, path.basename(folder)));
+    } });
+  const clean = items => manager.storage({ action: 'clean', fullName, items });
+  const scan = await manager.storage({ action: 'scan', fullName });
+  assert.deepEqual(scan.items.filter(item => item.canClean).map(item => item.id).sort(), ['.cache', 'node_modules']);
+  assert.equal(scan.items.find(item => item.id === '.cache').bytes, 5);
+  assert.equal(scan.total, scan.items.reduce((sum, item) => sum + item.bytes, 0));
+  await assert.rejects(manager.storage({ action: 'scan', fullName: '../escape' }), { statusCode: 400 });
+  for (const unsafe of [[], ['checkout'], ['.git'], ['../node_modules'], ['.cache', '.cache'], 'build', null]) {
+    await assert.rejects(clean(unsafe), { statusCode: 400 });
+  }
+  await assert.rejects(clean(['.cache', 'dist']), /tracked files/);
+  await assert.rejects(clean(['.next']), /nested/);
+  await assert.rejects(clean(['.turbo']), /Git repository/);
+  await assert.rejects(clean(['build']), /does not ignore/);
+  running = true;
+  await assert.rejects(clean(['node_modules']), /Stop/);
+  running = false;
+  assert.deepEqual(moved, []);
+  const updated = await clean(['.cache']);
+  assert.equal(updated.total, scan.total - 5);
+  assert.deepEqual(moved, ['.cache']);
+  assert.equal(await readFile(path.join(f.temp, '.cache/data'), 'utf8'), 'bytes');
+  assert.equal(await readFile(path.join(f.checkout, 'node_modules/data'), 'utf8'), 'bytes');
+  await git(f.checkout, 'add', '-f', 'node_modules/data');
+  await assert.rejects(clean(['node_modules']), /tracked files/);
+  await git(f.checkout, 'remote', 'set-url', 'origin', 'https://github.com/other/repo.git');
+  await assert.rejects(clean(['node_modules']), /origin/);
+});
+
+test('storage never follows symlinks, including dependency links, and rechecks cleanup targets', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t);
+  await f.clone();
+  await mkdir(path.join(f.checkout, '.git/info'), { recursive: true });
+  await writeFile(path.join(f.checkout, '.git/info/exclude'), '/node_modules/\n/dist/\n');
+  const folder = path.join(f.checkout, 'node_modules');
+  await mkdir(folder);
+  await symlink(f.seed, path.join(folder, 'dev'));
+  await mkdir(path.join(f.checkout, 'dist'));
+  const manager = createLocalRepoManager({ ...f.options, trash: file => rename(file, path.join(f.temp, 'trashed')) });
+  const scan = await manager.storage({ action: 'scan', fullName });
+  const dependency = scan.items.find(item => item.id === 'node_modules');
+  assert.ok(dependency.canClean);
+  assert.equal(dependency.bytes, 0);
+  await rename(path.join(f.checkout, 'dist'), path.join(f.temp, 'prior'));
+  await symlink(f.seed, path.join(f.checkout, 'dist'));
+  await assert.rejects(manager.storage({ action: 'clean', fullName, items: ['dist'] }), /regular/);
+  await manager.storage({ action: 'clean', fullName, items: ['node_modules'] });
+  assert.equal(await readFile(path.join(f.seed, 'README.md'), 'utf8'), 'initial version\n');
 });
 
 test('checks and previews compare remote changes without fetching into the checkout or running setup', async (t) => {

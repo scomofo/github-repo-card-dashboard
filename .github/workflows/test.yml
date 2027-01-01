@@ -19,8 +19,8 @@ jobs:
         run: |
           while IFS= read -r file; do
             node --check "$file"
-          done < <(git ls-files '*.mjs' 'assets/*.js')
-      - run: bash -n launch-dashboard.command install-macos.command
+          done < <(git ls-files '*.mjs' 'assets/*.js' 'scripts/menu-macos.js')
+      - run: bash -n launch-dashboard.command && bash -n install-macos.command
 
   test:
     runs-on: ubuntu-latest
@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: 20
       - run: npm test
-      - run: bash -n launch-dashboard.command install-macos.command
+      - run: bash -n launch-dashboard.command && bash -n install-macos.command
 
   windows-test:
     runs-on: windows-latest
@@ -40,6 +40,8 @@ jobs:
         with:
           node-version: 20
       - run: npm test
+        env:
+          REPO_DASHBOARD_TEST_MENU: '1'
       - name: Syntax-check every module
         shell: pwsh
         run: Get-ChildItem -Recurse -Filter *.mjs | ForEach-Object { node --check $_.FullName }
@@ -52,6 +54,8 @@ jobs:
         with:
           node-version: 20
       - run: npm test
+        env:
+          REPO_DASHBOARD_TEST_MENU: '1'
       - name: Install an app from a checkout with spaces in its path
         env:
           REPO_DASHBOARD_NO_OPEN: '1'
@@ -64,6 +68,11 @@ jobs:
           test -f "$HOME/Library/Application Support/Repo Dashboard/assets/launcher.js"
           test -f "$HOME/Library/Application Support/Repo Dashboard/assets/launcherSettings.js"
           test -f "$HOME/Library/Application Support/Repo Dashboard/assets/launcher.css"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/assets/workspaceTools.css"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/assets/workspaceTools.js"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/scripts/menu-macos.js"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/src/dashboardUpdater.mjs"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/src/projectFiles.mjs"
           test -f "$HOME/Library/Application Support/Repo Dashboard/src/processManager.mjs"
           test -f "$HOME/Library/Application Support/Repo Dashboard/src/localRepos.mjs"
           test -f "$HOME/Library/Application Support/Repo Dashboard/src/projectInstall.mjs"

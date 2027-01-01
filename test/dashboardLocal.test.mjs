@@ -316,6 +316,29 @@ test('a failed dependency installation leaves source downloaded and permits retr
   assert.ok(!rendered.includes('data-local-action="launch"'));
   assert.ok(!rendered.includes('App ready'));
   assert.match(api.els.localResults.textContent, /npm install failed/);
+  const fix = api.els.localResults.children.at(-1).children.at(-1);
+  assert.equal(fix.dataset.launcher, 'fix-setup');
+  assert.equal(fix.dataset.key, 'scott/music');
+  assert.match(fix.dataset.issue, /package unavailable/);
+});
+
+test('a missing native link still lets a trusted offline checkout launch from its card', async () => {
+  const calls = [];
+  const repo = checkout('scott/music', 'blocked', {
+    verified: true, project: { canLaunch: true }, linkedApp: { id: 'missing', missing: true }
+  });
+  const api = harness(async (_, options) => {
+    calls.push(JSON.parse(options.body).action);
+    return response({ message: 'Starting the app…' });
+  });
+  api.setRepos([repo]);
+  api.state.local.gitAvailable = false;
+  api.state.server.appLibrary = true;
+  api.els.localLibrary.classList.add('hidden');
+  assert.equal(api.localPrimaryAction(repo), 'launch');
+  assert.match(api.renderLocalRepo(repo.fullName), /Trusted offline copy/);
+  assert.equal(await api.handleCardDoubleClick(cardEvent(repo.fullName)), true);
+  assert.deepEqual(calls, ['launch']);
 });
 
 test('dirty apps launch their current checkout while automatic app updates remain blocked', async () => {

@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyPackageFailure, appendDiagnosticLog, writeDiagnosticLog } from './diagnostics.mjs';
 import { dashboardAppsRoot, dashboardProjectsRoot, isWindowsReservedName } from './platformPaths.mjs';
 import { findGodotExecutable } from './godotExecutable.mjs';
+import { diagnoseProject } from './projectDoctor.mjs';
 
 const LOCKS = { npm: ['npm-shrinkwrap.json', 'package-lock.json'], pnpm: ['pnpm-lock.yaml'], yarn: ['yarn.lock'], bun: ['bun.lock', 'bun.lockb'] };
 const INPUTS = ['package.json', ...Object.values(LOCKS).flat(), '.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml', 'bunfig.toml',
@@ -339,6 +340,18 @@ export function createProjectInstaller({
   // user's package registry authentication/environment for their own projects.
   const pending = new Set();
 
+  // A linked folder and a checkout can point at the same project. Serialize
+  // setup and launch by both the state key and the actual working directory.
+  async function lockProject({ fullName, directory }) {
+    const key = fullName.toLowerCase();
+    const resolved = await realpath(directory);
+    const folder = platform === 'linux' ? resolved : resolved.toLowerCase();
+    if (pending.has(key) || pending.has(folder)) throw new ProjectInstallError('This project is busy. Wait for launch or setup to finish.');
+    pending.add(key);
+    pending.add(folder);
+    return () => { pending.delete(key); pending.delete(folder); };
+  }
+
   async function outputDirectory(...folders) {
     for (const folder of folders) {
       await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -391,11 +404,30 @@ export function createProjectInstaller({
 
   async function installationRecord({ fullName, directory }, launchOnly = false) {
     try {
-      const saved = JSON.parse(await readFile(paths(fullName, launchOnly).recordPath, 'utf8'));
+      const { recordPath } = paths(fullName, launchOnly);
+      const ownerDir = path.join(stateRoot, fullName.split('/')[0]);
+      for (const folder of new Set([stateRoot, ownerDir, path.dirname(recordPath)])) {
+        if (!(await lstat(folder)).isDirectory()) return null;
+      }
+      const info = await lstat(recordPath);
+      if (!info.isFile() || info.size > 128 * 1024) return null;
+      const saved = JSON.parse(await readFile(recordPath, 'utf8'));
       if (saved?.version === 1 && Boolean(saved.launchOnly) === launchOnly && saved.directory === directory && saved.fullName === fullName
         && ['node', 'godot', 'static'].includes(saved.kind) && typeof saved.fingerprint === 'string') return saved;
     } catch { /* No usable setup record. */ }
     return null;
+  }
+
+  // Called only after the local manager validates the checkout and origin.
+  // A changed manifest does not revoke the user's earlier choice to launch.
+  async function isTrusted(input) {
+    const item = identity(input);
+    if (!await lstat(item.directory).then(info => info.isDirectory(), () => false)) return false;
+    for (const manual of [false, true]) {
+      const saved = await installationRecord(item, manual);
+      if (saved && /^[a-f0-9]{64}$/i.test(saved.fingerprint)) return true;
+    }
+    return false;
   }
 
   function launcherText(project, directory, recordPath, editor = false) {
@@ -462,19 +494,35 @@ export function createProjectInstaller({
     return project;
   }
 
-  async function install(input) {
+  async function doctor(input) {
+    const item = identity(input);
+    if (!await lstat(item.directory).then(info => info.isDirectory(), () => false)) {
+      throw new ProjectInstallError('Select a local project folder before checking dependencies.');
+    }
+    const { directory, project, managerPath } = await inspectInstallation(item);
+    return diagnoseProject({ directory, project, env: withoutDashboardPort(env),
+      findTool: name => managerPath ?? findManagerPath(name, { env: childEnv, platform }) });
+  }
+
+  async function setup(input, repairOnly) {
     const { directory, fullName } = identity(input);
-    const key = fullName.toLowerCase();
-    if (pending.has(key)) throw new ProjectInstallError('This app is already being installed. Wait for setup to finish.');
-    pending.add(key);
+    const release = await lockProject({ fullName, directory });
     try {
+      if (repairOnly && processManager?.isRunning?.(fullName, directory)) {
+        throw new ProjectInstallError('Stop this app before reinstalling dependencies.');
+      }
       const project = await inspectProject({ directory, fullName }, { env, platform });
       const { recordPath, logPath, launcherPath } = paths(fullName);
+      if (repairOnly && (!project.supported || project.kind !== 'node')) {
+        throw new ProjectInstallError('Dependency repair requires a supported Node.js project with a dev or start script.', 400);
+      }
       if (!project.supported) return describe(input);
-      const existingLauncher = await readFile(launcherPath, 'utf8').catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
-      if (existingLauncher !== null && !existingLauncher.includes(LAUNCHER_MARKER)) throw new ProjectInstallError('A different file already uses this launcher name. Move it aside before installing this app.');
+      if (!repairOnly) {
+        const existingLauncher = await readFile(launcherPath, 'utf8').catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
+        if (existingLauncher !== null && !existingLauncher.includes(LAUNCHER_MARKER)) throw new ProjectInstallError('A different file already uses this launcher name. Move it aside before installing this app.');
+      }
       await outputDirectory(stateRoot, path.dirname(recordPath));
-      await outputDirectory(launchersRoot, path.dirname(launcherPath));
+      if (!repairOnly) await outputDirectory(launchersRoot, path.dirname(launcherPath));
       // A failed repair invalidates readiness but preserves the user's choice
       // to manage this app. A first failed install creates no such record.
       const previous = await installationRecord({ directory, fullName });
@@ -515,7 +563,8 @@ export function createProjectInstaller({
           log += `\nStage: ${setupStage}\nReason: ${detail.reason}\n${error.output || 'The command or diagnostic log write could not finish.\n'}`;
           const written = await writeDiagnosticLog({ root: stateRoot, fullName, kind: 'install', content: log }).then(() => true, () => false);
           const label = setupStage === 'build' ? 'Project build failed' : 'Dependency installation failed';
-          throw new ProjectInstallError(`${label} (${detail.reason}). ${detail.message} Your source remains local. ${written ? `Check ${logPath}` : 'The diagnostic log could not be written; check folder permissions and disk space'}, then choose Install locally again.`, detail.statusCode);
+          const retry = repairOnly ? 'retry dependency repair' : 'choose Install locally again';
+          throw new ProjectInstallError(`${label} (${detail.reason}). ${detail.message} Your source remains local. ${written ? `Check ${logPath}` : 'The diagnostic log could not be written; check folder permissions and disk space'}, then ${retry}.`, detail.statusCode);
         }
         const after = await inspectProject({ directory, fullName });
         if (!after.supported || after.kind !== project.kind || after.fingerprint !== project.fingerprint) throw new ProjectInstallError('An installation script changed project setup files or created an invalid dependency folder. Review the changes in Terminal, then choose Install locally again.');
@@ -523,11 +572,24 @@ export function createProjectInstaller({
           throw new ProjectInstallError('The package manager finished without creating dependency files. Review the project setup in Terminal.');
         }
       }
+      if (repairOnly) {
+        // Keep the prior installation choice. Repairing a linked or manual
+        // project never creates a managed record or writes a launcher.
+        if (previous) {
+          const restored = { ...previous };
+          if (previous.fingerprint === project.fingerprint) delete restored.setupIncomplete;
+          await atomicWrite(recordPath, JSON.stringify(restored, null, 2) + '\n', 0o600);
+        }
+        return { message: `Reinstalled project dependencies with ${project.manager}.` + (project.needsBuild ? ' Build completed.' : '') };
+      }
       await saveLauncher({ directory, fullName, project }, managerPath, false);
       const installedMessage = `Installed ${fullName} locally. Double-click ${launcherPath} to run it.`;
       return { ...await describe({ directory, fullName }), message: installedMessage };
-    } finally { pending.delete(key); }
+    } finally { release(); }
   }
+
+  const install = input => setup(input, false);
+  const repairDependencies = input => setup(input, true);
 
   /** Regenerate an out-of-sync lockfile with the project's package manager.
    * Lockfile-only modes never run install scripts or write node_modules: the
@@ -536,10 +598,9 @@ export function createProjectInstaller({
    * stay Terminal-only. */
   async function repairLockfile(input) {
     const { directory, fullName } = identity(input);
-    const key = fullName.toLowerCase();
-    if (pending.has(key)) throw new ProjectInstallError('This app is already being installed. Wait for setup to finish.');
-    pending.add(key);
+    const release = await lockProject({ directory, fullName });
     try {
+      if (processManager?.isRunning?.(fullName, directory)) throw new ProjectInstallError('Stop this app before repairing its lockfile.');
       const project = await inspectProject({ directory, fullName }, { env, platform });
       if (!project.supported || project.kind !== 'node') throw new ProjectInstallError('Lockfile repair applies to Node.js projects with a dev or start script.', 400);
       if (!project.hasLock) throw new ProjectInstallError('This project has no lockfile to repair. Choose Install locally to set up its dependencies.', 400);
@@ -570,7 +631,7 @@ export function createProjectInstaller({
       if (!after.supported || after.kind !== project.kind) throw new ProjectInstallError('Lockfile repair changed project setup files into an unsupported state. Review the changes in Terminal.');
       return { repaired: true, manager: project.manager,
         message: `Regenerated the ${project.manager} lockfile. Review the changes (for example git diff ${LOCKS[project.manager].join(' ')}), then choose Install locally again.` };
-    } finally { pending.delete(key); }
+    } finally { release(); }
   }
 
   function startManaged(status, { profile, editor, script, managerPath }) {
@@ -591,7 +652,12 @@ export function createProjectInstaller({
   }
 
   async function launch(input) {
-    if (pending.has(identity(input).fullName.toLowerCase())) throw new ProjectInstallError('Wait for project setup to finish before launching.');
+    const release = await lockProject(identity(input));
+    try { return await launchProject(input); }
+    finally { release(); }
+  }
+
+  async function launchProject(input) {
     const status = await inspectInstallation(input);
     const { directory, fullName, legacy } = status;
     const project = descriptor(status);
@@ -644,5 +710,5 @@ export function createProjectInstaller({
     return { ...project, message: `Opening ${path.basename(directory)}. App output appears in Terminal.${setupHint}` };
   }
 
-  return { describe, install, launch, repairLockfile };
+  return { describe, doctor, install, isTrusted, launch, repairLockfile, repairDependencies };
 }

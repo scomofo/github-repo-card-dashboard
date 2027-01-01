@@ -1,0 +1,54 @@
+#paletteToggle kbd {
+  font: 11px system-ui, sans-serif; padding: 2px 5px; border: 1px solid var(--border);
+  border-radius: 5px; background: var(--panel-soft);
+}
+#paletteSearch { width: 100%; padding: 10px 12px; font-size: 15px; }
+#paletteResults { max-height: min(49vh, 490px); overflow-y: auto; margin: 12px 0; }
+#paletteResults button {
+  display: flex; width: 100%; padding: 10px; justify-content: space-between; align-items: center;
+  box-shadow: none; border: 1px solid transparent; background: transparent; white-space: normal;
+  text-align: left; font-size: 14px; overflow-wrap: anywhere;
+}
+#paletteResults button[aria-selected=true] { background: var(--accent-soft); border-color: var(--accent); }
+#paletteResults button:hover { background: var(--panel-soft); }
+#paletteResults button > span:last-child { color: var(--accent-text); font-size: 12px; flex: none; }
+#collectionsBar { margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--border); }
+#collectionFilter {
+  max-width: 100%; padding: 6px 10px; border: 1px solid var(--border-strong);
+  background: var(--panel); border-radius: var(--radius-sm); color: var(--text); font-size: 13px;
+}
+.tool-choices { margin: 12px 0; max-height: 42vh; overflow-y: auto; }
+.tool-choices label {
+  display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border);
+  padding: 11px 6px; cursor: pointer;
+}
+.tool-choices label:hover { background: var(--panel-soft); }
+.tool-choices label > span { flex: 1; }
+.tool-choices input[type=checkbox] { min-height: auto; accent-color: var(--accent); flex: none; }
+.tool-choices label > strong { flex: none; font-size: 12px; }
+.checkout-tools { margin: 0 0 9px; }
+.missing-link {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;
+  font-size: 13px; color: var(--warn);
+}
+.missing-link button { min-height: 32px; font-size: 12px; }
+#launcherBody code { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+#launcherBody .setting-row small { overflow-wrap: anywhere; }
+@media (max-width: 540px) {
+  #collectionFilter { width: 100%; }
+  #launcherBody .local-buttons button { white-space: normal; }
+}
+.setup-guide, .check-actions button {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 34px;
+  padding: 5px 10px; font-size: 12px; line-height: 1.4; white-space: normal;
+}
+.setup-guide {
+  text-decoration: none; font-weight: 600; color: var(--accent-text); background: var(--accent-soft);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+}
+.setup-guide:hover { border-color: var(--accent); text-decoration: underline; }
+.check-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: end; }
+@media (max-width: 540px) {
+  .check-actions { justify-content: start; }
+  .setting-row:has(.check-actions) > div { flex-basis: 100%; }
+}

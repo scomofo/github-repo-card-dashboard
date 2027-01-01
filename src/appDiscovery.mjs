@@ -62,19 +62,58 @@ export async function targetStamp(target) {
   return [info.dev, info.ino, info.ctimeNs, info.size].join(':');
 }
 
+// A rename usually preserves the file ID. This is a hint for the picker,
+// never authority to replace a path or launch the newly found file.
+export async function targetLocator(target) {
+  const info = await lstat(target, { bigint: true });
+  return info.ino ? [info.dev, info.ino, info.birthtimeNs].join(':') : undefined;
+}
+
 export async function discoverApps({ platform, locations, repos, linked, repoRoot, describeFolder }) {
   const names = repositoryNames(repos, linked);
+  if (!names.size) return { suggestions: [], truncated: false };
+  return scanForApps({ platform, locations, repoRoot, describeFolder, matches({ name, kind }) {
+    const fullName = names.get(matchKey(kind === 'app' ? path.parse(name).name : name));
+    return fullName ? [{ fullName }] : [];
+  } });
+}
+
+export async function discoverRepairs({ platform, locations, missing, linked, describeFolder }) {
+  if (!missing.length) return { suggestions: [], truncated: false };
+  const roots = new Map();
+  for (const { target } of missing) {
+    const directory = path.dirname(target);
+    if (directory !== path.parse(directory).root && !/^[\\/]{2}/.test(directory)) {
+      roots.set(directory, { directory, depth: 0, projects: true, exact: true });
+    }
+  }
+  for (const location of locations) {
+    roots.set(location.directory, { ...location, projects: location.projects || roots.has(location.directory) });
+  }
+  const used = new Set(linked.filter(link => !link.fullName).map(link => link.target));
+  const findById = missing.some(link => link.locator);
+  return scanForApps({ platform, locations: [...roots.values()], describeFolder, async matches({ kind, name, target }) {
+    const locator = findById ? await targetLocator(target) : undefined;
+    return missing.filter(link => kind === link.kind && target !== link.target
+      && (link.fullName || !used.has(target))
+      && ((locator && locator === link.locator) || matchKey(name) === matchKey(path.basename(link.target))))
+      .map(link => ({ linkId: link.id, fullName: link.fullName }));
+  } });
+}
+
+async function scanForApps({ platform, locations, repoRoot, describeFolder, matches }) {
   const suggestions = [];
-  if (!names.size) return { suggestions, truncated: false };
   const locationsToVisit = [...locations];
   const seen = new Set();
   const blocked = repoRoot && path.resolve(repoRoot);
   let remaining = 6000;
   let candidates = 150;
   let truncated = false;
-  for (const { directory, depth, projects } of locationsToVisit) {
+  for (const { directory, depth, projects, exact } of locationsToVisit) {
     try {
       const canonical = await realpath(directory);
+      if (exact && canonical !== directory) continue;
+      if (canonical === path.parse(canonical).root || /^[\\/]{2}/.test(canonical)) continue;
       if (seen.has(canonical) || !(await lstat(directory)).isDirectory()) continue;
       seen.add(canonical);
       for await (const entry of await opendir(canonical)) {
@@ -91,15 +130,18 @@ export async function discoverApps({ platform, locations, repos, linked, repoRoo
           else truncated = true;
         }
         if (!native && !(projects && folder)) continue;
-        const fullName = names.get(matchKey(native ? path.parse(entry.name).name : entry.name));
-        if (!fullName) continue;
-        if (--candidates < 0) return { suggestions, truncated: true };
         try {
+          const candidate = { name: entry.name, target, kind: native ? 'app' : 'folder' };
+          const matchesHere = await matches(candidate);
+          if (!matchesHere.length) continue;
           if (await realpath(target) !== target) continue;
-          const item = { id: randomUUID(), fullName, name: entry.name, target, kind: native ? 'app' : 'folder' };
           const stamp = await targetStamp(target);
-          if (!native && !(await describeFolder(item)).canLaunch) continue;
-          suggestions.push({ item, stamp });
+          for (const { linkId, fullName } of matchesHere) {
+            if (--candidates < 0) return { suggestions, truncated: true };
+            const item = { id: randomUUID(), fullName, ...candidate };
+            if (!native && !(await describeFolder(item)).canLaunch) continue;
+            suggestions.push({ item, stamp, linkId });
+          }
         } catch { /* Unreadable or replaced candidates are never offered. */ }
       }
     } catch { /* Missing and inaccessible locations are common. */ }

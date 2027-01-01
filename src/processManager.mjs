@@ -1,8 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { openBrowser, watchProjectUrls } from '../scripts/project-launcher.mjs';
 import { spawnTarget, withoutDashboardPort } from './projectInstall.mjs';
+import { checkLocalUrl, waitForLocalUrl } from './projectHealth.mjs';
 
 const exec = promisify(execFile);
 const problem = (message, statusCode = 409) => Object.assign(new Error(message), { statusCode });
@@ -42,7 +44,14 @@ function snapshot(job) {
   const { key, profile, status, message, url } = job;
   // Paths, query strings and fragments can all contain login tokens.
   // Keep the full URL private for the OS opener.
-  return { key, profile, status, message, ...(url ? { url: new URL(url).origin + '/' } : {}) };
+  return { key, profile, status, message, checking: Boolean(job.probe), ready: Boolean(url && job.ready),
+    ...(url ? { url: new URL(url).origin + '/' } : {}) };
+}
+
+function workingFolder(directory) {
+  let resolved = path.resolve(directory);
+  try { resolved = realpathSync.native(resolved); } catch { /* Compare paths even if a folder was moved. */ }
+  return process.platform === 'linux' ? resolved : resolved.toLowerCase();
 }
 
 function live(job) {
@@ -67,7 +76,7 @@ function openManagedUrl(url) {
 
 // This registry is intentionally session-local. No persisted PID, process
 // name, port, or value supplied by a browser can grant ownership of an app.
-export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs = 1000, stopTimeoutMs = 3000 } = {}) {
+export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs = 1000, stopTimeoutMs = 3000, healthTimeoutMs = 20000 } = {}) {
   const jobs = new Map();
   let closing = false;
 
@@ -80,9 +89,24 @@ export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs 
   async function open(key) {
     const job = lookup(key);
     if (!live(job) || job.stopping || !job.url) throw problem('This app has no active local URL.');
+    const ready = await checkLocalUrl(job.url);
+    if (!live(job) || job.stopping || !job.url) throw problem('This app has no active local URL.');
+    setHealth(job, ready);
     try { await openUrl(job.url); }
     catch { throw problem('Could not open the app in your browser.', 502); }
     return { ...snapshot(job), message: 'Opening the app in your browser.' };
+  }
+
+  function setHealth(job, ready) {
+    job.ready = ready;
+    job.message = ready ? 'The local app is responding.'
+      : 'Process running. Local URL unverified. Choose Open to check it in your browser or restart the app.';
+  }
+
+  function isRunning(key, directory) {
+    if (typeof key === 'string' && jobs.get(key.toLowerCase())?.child) return true;
+    const folder = directory && workingFolder(directory);
+    return Boolean(folder && [...jobs.values()].some(job => job.child && job.cwd === folder));
   }
 
   function assertCanStart(key) {
@@ -93,7 +117,7 @@ export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs 
   // Called only with the validated launcher and arguments from projectInstall.
   function start({ key, profile = 'auto', file, args, cwd, env, detectUrl = true, openOnStart = true }) {
     assertCanStart(key);
-    const job = { key, profile, status: 'starting', message: 'Starting the app…' };
+    const job = { key, profile, cwd: cwd && workingFolder(cwd), status: 'starting', message: 'Starting the app…' };
     jobs.set(key.toLowerCase(), job);
     const { file: target, args: argv } = spawnTarget(file, args);
     const windows = process.platform === 'win32';
@@ -120,7 +144,7 @@ export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs 
     function running() {
       if (!live(job) || job.stopping) return;
       job.status = 'running';
-      job.message = 'App is running.';
+      job.message = job.probe ? 'Process running. Waiting for the local server…' : 'Process running.';
     }
     // Native apps and many desktop projects never advertise an HTTP address.
     const startupTimer = setTimeout(() => { if (job.status === 'starting') running(); }, runningDelayMs);
@@ -128,6 +152,8 @@ export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs 
       if (job.child !== child) return;
       clearTimeout(startupTimer);
       clearTimeout(flushTimer);
+      job.probe?.abort();
+      delete job.probe;
       delete job.child;
       delete job.url;
       child.stdout.destroy();
@@ -151,12 +177,22 @@ export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs 
       stream.setEncoding('utf8');
       stream.on('data', text => { output = (output + text).slice(-32768); });
     }
-    if (detectUrl) watchProjectUrls([child.stdout, child.stderr], url => {
+    if (detectUrl) watchProjectUrls([child.stdout, child.stderr], async url => {
       if (!live(job) || job.stopping || /EADDRINUSE|address already in use/i.test(output)) return;
-      job.url = url;
+      job.probe = new AbortController();
       running();
-      if (openOnStart) {
-        open(key).catch(() => { if (live(job)) job.message = 'Running. Open the local URL in your browser.'; });
+      const ready = await waitForLocalUrl(url, { signal: job.probe.signal, timeoutMs: healthTimeoutMs });
+      delete job.probe;
+      if (!live(job) || job.stopping) return;
+      if (/EADDRINUSE|address already in use/i.test(output)) {
+        job.message = 'The local port is already in use. Close the other app and restart this one.';
+        return;
+      }
+      job.url = url;
+      setHealth(job, ready);
+      if (ready && openOnStart) {
+        try { await openUrl(url); }
+        catch { if (live(job)) job.message = 'The app is ready. Choose Open to try your browser again.'; }
       }
     });
     return snapshot(job);
@@ -188,6 +224,7 @@ export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs 
     const job = lookup(key);
     if (!job.child) return snapshot(job);
     if (!job.stopping) {
+      job.probe?.abort();
       job.stopping = terminate(job).finally(() => { delete job.stopping; });
     }
     return job.stopping;
@@ -198,5 +235,5 @@ export function createProcessManager({ openUrl = openManagedUrl, runningDelayMs 
     await Promise.all([...jobs.values()].filter(job => job.child).map(job => stop(job.key)));
   }
 
-  return { assertCanStart, start, list: () => [...jobs.values()].map(snapshot), open, stop, shutdown };
+  return { assertCanStart, isRunning, start, list: () => [...jobs.values()].map(snapshot), open, stop, shutdown };
 }

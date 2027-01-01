@@ -177,3 +177,85 @@ test('launcher endpoints expose public scripts and forward only scoped action fi
     { action: 'launch', fullName: key, profile: 'production' }, { shutdown: true }
   ]);
 });
+
+test('maintenance endpoints use session protection and pass reviewed IDs without accepting paths or commands', async t => {
+  const calls = [];
+  const server = createDashboardServer({
+    localManager: {
+      doctor: async fullName => calls.push({ doctor: fullName }),
+      repairDependencies: async fullName => calls.push({ repairDependencies: fullName }),
+      editFile: async (fullName, action) => calls.push({ fullName, action }),
+      storage: async input => calls.push(input),
+      runAction: async input => calls.push(input)
+    },
+    appLibrary: { request: async input => calls.push(input) },
+    dashboardUpdater: { request: async input => calls.push(input) }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const { csrfToken } = await fetch(base + '/api/health').then(res => res.json());
+  function post(route, payload, token = csrfToken) {
+    return fetch(base + '/api/local/' + route, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Repo-Dashboard-Token': token },
+      body: JSON.stringify({ ...payload, path: '/untrusted', target: '/path', githubToken: 'PRIVATE', command: 'ignored', url: 'https://example.com' })
+    });
+  }
+  for (const route of ['storage', 'doctor', 'fix', 'apps', 'dashboard-update', 'menu']) {
+    assert.equal((await post(route, { action: 'clean' }, '')).status, 403);
+  }
+  const fullName = 'team/app';
+  const storage = { action: 'clean', fullName, items: ['.cache'] };
+  const rollback = { action: 'rollback', fullName, from: 'a'.repeat(40), to: 'b'.repeat(40) };
+  await post('doctor', { fullName });
+  await post('fix', { fullName, action: 'repair-dependencies' });
+  await post('fix', { fullName, action: 'edit-config' });
+  await post('apps', { id: 'previous', action: 'edit-manifest' });
+  assert.equal((await post('fix', { fullName, action: 'run' })).status, 400);
+  await post('storage', storage);
+  await post('action', rollback);
+  await post('apps', { action: 'repair', id: 'previous', suggestionId: 'verified' });
+  await post('dashboard-update', { action: 'check' });
+  assert.deepEqual(calls, [
+    { doctor: fullName }, { repairDependencies: fullName }, { fullName, action: 'edit-config' },
+    { action: 'edit-manifest', fullName: undefined, id: 'previous' }, storage, rollback,
+    { action: 'repair', fullName: undefined, id: 'previous', suggestionId: 'verified' },
+    { action: 'check', revision: undefined }
+  ]);
+});
+
+test('dashboard replacement rejects active jobs and concurrent changes, releases errors and closes after success', async t => {
+  const jobs = [{ status: 'running' }];
+  let started, release;
+  const busy = new Promise(resolve => { started = resolve; });
+  const pending = new Promise(resolve => { release = resolve; });
+  const installed = [];
+  const server = createDashboardServer({
+    processManager: { list: () => jobs, async shutdown() {} },
+    localManager: { runAction: async () => { started(); await pending; return { ok: true }; } },
+    dashboardUpdater: { request: async ({ revision }) => {
+      if (revision === 'invalid') throw Object.assign(new Error('Expired review.'), { statusCode: 409 });
+      installed.push(revision);
+      return { updated: true };
+    } }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { release(); if (server.listening) server.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const { csrfToken } = await fetch(base + '/api/health').then(res => res.json());
+  const post = (revision, endpoint = 'dashboard-update') => fetch(base + '/api/local/' + endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Repo-Dashboard-Token': csrfToken },
+    body: JSON.stringify({ action: endpoint === 'action' ? 'update' : 'apply', revision })
+  });
+  assert.equal((await post('active')).status, 409);
+  jobs.length = 0;
+  const mutation = post('local', 'action');
+  await busy;
+  assert.equal((await post('concurrent')).status, 409);
+  release();
+  await mutation;
+  assert.equal((await post('invalid')).status, 409);
+  assert.deepEqual(await (await post('selected')).json(), { updated: true });
+  assert.deepEqual(installed, ['selected']);
+  assert.equal(server.listening, false);
+});

@@ -73,6 +73,55 @@ test('npm setup runs lifecycle scripts, creates a runnable launcher, and leaves 
   assert.equal((await f.installer.launch(f.input)).ready, true);
 });
 
+test('repair runs Node setup and required build without enrolling a linked project or racing a checkout alias', async t => {
+  const f = await fixture(t, { name: 'local-app', version: '1.0.0', private: true,
+    scripts: { postinstall: 'node setup.cjs', build: 'node build.cjs', start: 'node app.cjs' } });
+  const input = { ...f.input, fullName: 'linked/test-folder' };
+  await writeFile(path.join(f.directory, 'setup.cjs'), `
+    const fs = require('node:fs');
+    fs.writeFileSync('started', '1');
+    const limit = Date.now() + 20000;
+    const timer = setInterval(() => {
+      if (Date.now() > limit) process.exit(1);
+      if (fs.existsSync('continue')) clearInterval(timer);
+    }, 20);`);
+  await writeFile(path.join(f.directory, 'build.cjs'), "require('node:fs').writeFileSync('built', 'yes')");
+  const repair = f.installer.repairDependencies(input);
+  const started = path.join(f.directory, 'started');
+  const deadline = Date.now() + 20000;
+  try {
+    while (Date.now() < deadline && !await stat(started).catch(() => null)) await Promise.race([delay(30), repair]);
+    assert.ok(await stat(started));
+    await assert.rejects(f.installer.launch(f.input), /busy/);
+    await assert.rejects(f.installer.install(f.input), /busy/);
+    await assert.rejects(f.installer.repairLockfile(f.input), /busy/);
+  } finally {
+    await writeFile(path.join(f.directory, 'continue'), '1');
+    await repair;
+  }
+  assert.equal(await readFile(path.join(f.directory, 'built'), 'utf8'), 'yes');
+  assert.equal((await f.installer.describe(input)).managed, false);
+  await assert.rejects(stat(f.launchersRoot), { code: 'ENOENT' });
+  await assert.rejects(stat(path.join(f.stateRoot, 'linked/test-folder.json')), { code: 'ENOENT' });
+  const installed = await f.install();
+  const prior = await readFile(installed.launcherPath);
+  assert.match((await f.installer.repairDependencies(f.input)).message, /Build completed/);
+  assert.equal((await f.describe()).ready, true);
+  assert.deepEqual(await readFile(installed.launcherPath), prior);
+});
+
+test('dependency repair rejects running apps and non-Node projects', async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.directory, 'index.html'), '<p>Static</p>');
+  await assert.rejects(f.installer.repairDependencies(f.input), { statusCode: 400 });
+  await f.writeManifest({ scripts: { dev: 'node app.js' } });
+  const installer = createProjectInstaller({ stateRoot: f.stateRoot, launchersRoot: f.launchersRoot,
+    processManager: { isRunning: () => true } });
+  await assert.rejects(installer.repairDependencies(f.input), /Stop/);
+  await assert.rejects(installer.repairLockfile(f.input), /Stop/);
+  await assert.rejects(stat(f.stateRoot), { code: 'ENOENT' });
+});
+
 test('launch runs a manually configured Node project without install, build, lockfile changes or dashboard credentials', async (t) => {
   const f = await fixture(t, { name: 'demo', dependencies: { helper: 'file:./helper' }, scripts: {
     start: 'node app.cjs', postinstall: 'node setup.cjs', build: 'node setup.cjs'

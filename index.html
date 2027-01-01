@@ -1317,7 +1317,7 @@
     .local-results .error { color: var(--danger); }
     .local-results .success { color: var(--ok); }
     .local-results .stash-offer { list-style: none; margin: 6px 0; }
-    .local-results .stash-offer button { margin-left: 8px; }
+    .local-results .stash-offer button, .local-results .error button { margin-left: 8px; }
     .local-live-log { max-height: 180px; overflow-y: auto; margin: 6px 0 0; padding: 8px 10px; border-radius: 8px;
       border: 1px solid var(--border); background: var(--panel-soft); color: var(--text);
       font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -1363,6 +1363,7 @@
     }
   </style>
   <link rel="stylesheet" href="./assets/launcher.css">
+  <link rel="stylesheet" href="./assets/workspaceTools.css">
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -1409,6 +1410,7 @@
           <span id="repoMetrics" class="local-metrics hidden" title="Repositories in this GitHub account"><strong id="localInstalled">—</strong> downloaded · <strong id="localReady">—</strong> ready</span>
         </div>
         <div class="local-toolbar">
+          <button id="paletteToggle" class="ghost" type="button" data-launcher="palette" aria-keyshortcuts="Control+k Meta+k"><svg class="icon"><use href="#i-search"/></svg>Quick launch <kbd id="paletteShortcut">Ctrl K</kbd></button>
           <button id="libraryToggle" class="primary hidden" type="button" aria-expanded="false" aria-controls="localLibrary"><svg class="icon"><use href="#i-play"/></svg>My apps</button>
           <button id="localScan" class="hidden" type="button" disabled>Scan local status</button>
           <button id="localUpdateAll" class="hidden" type="button" disabled>Update installed</button>
@@ -1439,6 +1441,7 @@
           <button type="button" class="ghost" data-app-action="list">Refresh list</button>
         </div>
         <p class="local-note">Open an app without signing in to GitHub. Link a trusted app, shortcut or project folder from this computer. Unlinking keeps its files.</p>
+        <div id="collectionsBar" class="local-toolbar"></div>
         <div class="app-list" id="appList"></div>
         <div class="app-status" id="appStatus" role="status"></div>
       </div>
@@ -1638,6 +1641,7 @@
     <p class="local-note" id="launcherNotice" role="status"></p>
   </dialog>
   <script src="./assets/launcherSettings.js"></script>
+  <script src="./assets/workspaceTools.js"></script>
   <script src="./assets/launcher.js"></script>
   <script>
     const STORAGE_TOKEN = 'repoDashboard.githubToken';
@@ -1729,7 +1733,7 @@
 
     const launcher = window.createLauncher?.({
       state, els, escapeHtml, icon, localRequest, runLocalAction, libraryAction, localManagerReady,
-      applyLink, renderLocalViews, render, loadPins, saveSettings, syncControls, applyTheme, showToast,
+      applyLink, renderLocalViews, render, openDrawer, readLocalStatus, loadPins, saveSettings, syncControls, applyTheme, showToast,
       canUpdateLocal, batchAction, scanLocalRepos, updateInstalledRepos, closeLocalLibrary, hydrateProjectIcons
     });
     init();
@@ -3084,13 +3088,13 @@
 
     function canLaunchLocal(local) {
       return ['darwin', 'win32'].includes(state.server.platform)
-        && Boolean(local?.linkedApp || canLaunchCheckout(local));
+        && Boolean(local?.linkedApp && !local.linkedApp.missing || canLaunchCheckout(local));
     }
 
     function localPrimaryAction(repo) {
-      if (repo?.linkedApp) return 'launch-linked';
+      if (repo?.linkedApp && !repo.linkedApp.missing) return 'launch-linked';
       if (canLaunchCheckout(repo)) return 'launch';
-      return canInstallLocal(repo) ? 'install' : null;
+      return repo?.linkedApp?.missing ? null : canInstallLocal(repo) ? 'install' : null;
     }
 
     function closeLocalLibrary() {
@@ -3146,8 +3150,8 @@
 
     function gitMissingHint() {
       return state.server.platform === 'win32'
-        ? 'Git is unavailable. Install Git for Windows (https://git-scm.com/download/win), reopen Repo Dashboard, then scan again.'
-        : 'Git is unavailable. Open Terminal, run xcode-select --install, then scan again.';
+        ? 'Git is unavailable. Choose Get Git to install Git for Windows, reopen Repo Dashboard, then scan again.'
+        : 'Git is unavailable. Choose Get Git to set up Git for macOS, then scan again.';
     }
 
     function renderLocalPanel() {
@@ -3196,7 +3200,9 @@
       const canManageApp = canAct && state.server.projectInstall;
       const labels = { 'not-installed': 'Not downloaded', ready: repo?.project?.ready ? 'App ready · clean' : 'Source downloaded', dirty: 'Local changes', behind: 'Updates available',
         ahead: 'Local commits', diverged: 'Histories diverged', blocked: 'Needs attention' };
-      const label = !available ? 'Local manager offline' : pending ? 'Working…' : !repo ? 'Not scanned' : labels[repo.state] || 'Needs attention';
+      const label = !available ? 'Local manager offline' : pending ? 'Working…' : !repo ? 'Not scanned'
+        : !state.local.gitAvailable && repo.verified && repo.project?.canLaunch ? 'Trusted offline copy'
+        : labels[repo.state] || 'Needs attention';
       const tone = pending ? 'info' : repo?.state === 'ready' && repo.project?.ready ? 'ok' : repo?.state === 'behind' ? 'info'
         : repo && !['ready', 'not-installed'].includes(repo.state) ? 'warn' : '';
       // Project type is its own neutral identity, independent of the git-state
@@ -3217,7 +3223,7 @@
       const appMessage = repo?.project?.message || (repo?.installed && !repo.project?.ready ? 'Source is downloaded. App setup has not completed.' : '');
       const launchMessage = state.local.launchMessages.get(fullName);
       const launchControls = launcher?.card(repo, fullName, busy) || '';
-      const running = linked ? launcher?.activeLink(linked) : launcher?.isActive(fullName);
+      const running = action === 'launch-linked' ? launcher?.activeLink(linked) : launcher?.isActive(fullName);
       return `<div class="local-repo">
         <div class="local-state-row"><span class="badge ${tone}">${escapeHtml(label)}</span>
           ${kindBadge ? `<span class="badge info" title="Detected project type">${escapeHtml(kindBadge)}</span>` : ''}
@@ -3232,11 +3238,11 @@
         ${launchMessage ? `<p class="local-note" role="status"><strong>Launch app</strong> · ${escapeHtml(launchMessage)}</p>` : ''}
         ${repo?.message && (detail || !allowed && repo.state !== 'not-installed') ? `<p class="local-note">${escapeHtml(repo.message)}</p>` : ''}
         <div class="local-buttons">
-          ${launching && running ? '' : button(action || 'install', actionLabel, launching ? canLaunch : canManageApp && allowed, true)}
-          ${linked && canLaunchCheckout(repo) && !launcher?.isActive(fullName) ? button('launch', 'Launch checkout', canManageApp) : ''}
+          ${launching && running || linked?.missing && !action ? '' : button(action || 'install', actionLabel, launching ? canLaunch : canManageApp && allowed, true)}
+          ${linked && !linked.missing && canLaunchCheckout(repo) && !launcher?.isActive(fullName) ? button('launch', 'Launch checkout', available && state.server.projectInstall && !busy) : ''}
           ${managedApp(repo) && canUpdateLocal(repo) ? button('update-app', 'Update app', canManageApp) : ''}
           ${launching && canInstallLocal(repo) && (!repo.project?.ready || detail) ? button('install', repo.project?.ready ? 'Reinstall' : 'Install locally', canManageApp) : ''}
-          ${repo?.installed ? `${button('open', openerLabels[0], canOpen)}${button('terminal', openerLabels[1], canOpen)}` : ''}
+          ${repo?.installed ? `${button('open', openerLabels[0], canOpen || available && repo.verified && !state.local.gitAvailable && !busy)}${button('terminal', openerLabels[1], canOpen)}` : ''}
           ${detail ? button(repo?.installed ? 'update' : 'clone', repo?.installed ? 'Update source only' : 'Download source only', canAct && (repo?.installed ? canUpdateLocal(repo) : repo?.state === 'not-installed')) : ''}
           ${repo?.state === 'dirty' ? button('stash', 'Stash changes', canAct) : ''}
         </div>
@@ -3264,17 +3270,17 @@
       launcher?.sync();
     }
 
-    function localResult(fullName, message, success = true) {
+    function localResult(fullName, message, success = true, action) {
       const item = document.createElement('li');
       item.className = success ? 'success' : 'error';
       item.textContent = `${fullName ? `${fullName}: ` : ''}${message}`;
-      if (!success && fullName && message.includes('LOCKFILE_MISMATCH')) {
+      if (!success && fullName && ['install', 'update-app', 'repair-lockfile'].includes(action)) {
         const repair = document.createElement('button');
         repair.type = 'button';
-        repair.dataset.localAction = 'repair-lockfile';
-        repair.dataset.localRepo = fullName;
-        repair.textContent = 'Repair lockfile';
-        item.appendChild(document.createTextNode(' '));
+        repair.dataset.launcher = 'fix-setup';
+        repair.dataset.key = fullName;
+        repair.dataset.issue = message;
+        repair.textContent = 'Fix app';
         item.appendChild(repair);
       }
       els.localResults.appendChild(item);
@@ -3417,7 +3423,7 @@
           state.local.launchMessages.delete(fullName);
           launcher.failed(key, error.message);
         } else if (launching || library) state.local.launchMessages.set(fullName, error.message);
-        localResult(fullName, error.message, false);
+        localResult(fullName, error.message, false, action);
       } finally {
         if (logTimer) { clearInterval(logTimer); logTimer = null; await pollLog(); }
         if (localManagerReady() && ['clone', 'update', 'install', 'update-app', 'stash', 'repair-lockfile'].includes(action)) {
@@ -3552,7 +3558,7 @@
         const body = await response.json();
         if (!response.ok || !body.ok || body.app !== 'repo-dashboard') throw new Error('Local manager unavailable.');
         state.server = { checked: true, online: true, openai: Boolean(body.openai), model: body.model || '',
-          localRepos: Boolean(body.localRepos && body.csrfToken), appLibrary: Boolean(body.appLibrary), projectInstall: Boolean(body.projectInstall), csrfToken: body.csrfToken || '', platform: body.platform || '' };
+          desktopMenu: body.desktopMenu, localRepos: Boolean(body.localRepos && body.csrfToken), appLibrary: Boolean(body.appLibrary), projectInstall: Boolean(body.projectInstall), csrfToken: body.csrfToken || '', platform: body.platform || '' };
       } catch (error) {
         state.server = { checked: true, online: false, openai: false, model: '', localRepos: false, projectInstall: false, csrfToken: '', platform: '' };
       }

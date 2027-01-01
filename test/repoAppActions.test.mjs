@@ -129,6 +129,131 @@ test('failed dependency setup after an update stays unready and can be retried o
   assert.equal(result.repo.dirty, true, 'dependency retry preserves the user’s manifest fix');
 });
 
+test('rollback restores the prior setup and source even if the new setup failed', async t => {
+  const f = await fixture(t);
+  const install = await f.manager.runAction({ fullName, action: 'install' });
+  assert.ok(install.repo.project.ready);
+  const original = await git(f.directory, 'rev-parse', 'HEAD');
+  f.manifest.version = '1.0.1';
+  f.manifest.scripts.postinstall = 'node setup.mjs && node -e "process.exit(1)"';
+  await writeFile(path.join(f.seed, 'package.json'), JSON.stringify(f.manifest));
+  await writeSetup(f.seed, 'bad release');
+  await f.publish();
+  await assert.rejects(f.manager.runAction({ fullName, action: 'update-app' }), /Source update completed/);
+  const marker = path.join(f.directory, 'node_modules/setup-marker');
+  assert.equal(await readFile(marker, 'utf8'), 'bad release');
+  assert.equal((await f.status()).rollback.managed, true);
+  const manager = createLocalRepoManager(f.options);
+  const restored = await manager.runAction({ fullName, action: 'rollback' });
+  assert.equal(await git(f.directory, 'rev-parse', 'HEAD'), original);
+  assert.equal(await readFile(marker, 'utf8'), 'first');
+  assert.ok(restored.repo.project.ready);
+  assert.equal(restored.repo.rollback, null);
+});
+
+test('without Git only a matching trusted checkout can launch or run diagnostics', async t => {
+  const f = await fixture(t);
+  await f.manager.runAction({ fullName, action: 'clone' });
+  const originalPath = process.env.PATH;
+  const opened = [];
+  let offline;
+  try {
+    process.env.PATH = path.join(f.temp, 'no-git');
+    offline = createLocalRepoManager({ ...f.options, openFolder: async directory => opened.push(directory),
+      projectInstaller: { ...f.options.projectInstaller,
+      doctor: async data => ({ ...data, status: 'ok' }) } });
+  } finally { process.env.PATH = originalPath; }
+  assert.equal((await offline.status([fullName])).gitAvailable, false);
+  const launch = () => offline.runAction({ fullName, action: 'launch' });
+  await assert.rejects(launch(), /first launch/);
+  await assert.rejects(offline.runAction({ fullName, action: 'open' }), /first launch/);
+  await assert.rejects(offline.repairDependencies(fullName), /first launch/);
+  await assert.rejects(offline.doctor(fullName), /first launch/);
+  await assert.rejects(offline.doctor('../outside'), { statusCode: 400 });
+  await f.manager.runAction({ fullName, action: 'launch' });
+  const manual = await launch();
+  assert.equal(manual.repo.state, 'blocked');
+  assert.equal(manual.repo.verified, true);
+  assert.equal(manual.repo.project.canLaunch, true);
+  assert.equal(manual.repo.project.managed, false);
+  await offline.runAction({ fullName, action: 'open', path: '/other' });
+  assert.deepEqual(opened, [f.directory]);
+  assert.deepEqual(await offline.doctor(fullName), { fullName, directory: f.directory, status: 'ok' });
+  for (const action of ['install', 'update', 'update-app', 'rollback']) {
+    await assert.rejects(offline.runAction({ fullName, action }), { reasonCode: 'git-unavailable' });
+  }
+  await f.manager.runAction({ fullName, action: 'install' });
+  await rm(path.join(f.temp, 'state/owner/launch/local-app.json'));
+  assert.ok((await launch()).repo.project.ready);
+  await git(f.directory, 'remote', 'set-url', 'origin', 'https://github.com/someone/else.git');
+  await assert.rejects(launch(), /origin/);
+  await assert.rejects(offline.runAction({ fullName, action: 'open' }), /origin/);
+  await assert.rejects(offline.repairDependencies(fullName), /origin/);
+  assert.deepEqual(opened, [f.directory]);
+  assert.equal((await offline.status([fullName])).repos[0].verified, false);
+  await assert.rejects(f.manager.runAction({ fullName, action: 'launch' }), /origin/);
+  await git(f.directory, 'remote', 'set-url', 'origin', f.options.remoteUrlForTests());
+  await git(f.directory, 'config', 'include.path', 'extra.config');
+  await assert.rejects(launch(), /origin/);
+  await git(f.directory, 'config', '--unset', 'include.path');
+  if (process.platform !== 'win32') {
+    const config = path.join(f.directory, '.git/config');
+    const copy = path.join(f.temp, 'saved-config');
+    await writeFile(copy, await readFile(config));
+    await rm(config);
+    await symlink(copy, config);
+    await assert.rejects(launch(), /origin/);
+  }
+});
+
+test('checkout dependency repair uses the current working tree without updating Git or creating a launcher', async t => {
+  const f = await fixture(t);
+  await f.manager.runAction({ fullName, action: 'clone' });
+  const head = await git(f.directory, 'rev-parse', 'HEAD');
+  await writeSetup(f.seed, 'incoming');
+  await f.publish();
+  await writeSetup(f.directory, 'working tree');
+  const result = await f.manager.repairDependencies(fullName);
+  assert.match(result.message, /Reinstalled.*npm/);
+  assert.equal(await readFile(path.join(f.directory, 'node_modules/setup-marker'), 'utf8'), 'working tree');
+  assert.equal(await git(f.directory, 'rev-parse', 'HEAD'), head);
+  assert.equal(await git(f.directory, 'rev-parse', 'origin/main'), head);
+  assert.equal((await f.status()).project.managed, false);
+  await assert.rejects(stat(path.join(f.temp, 'launchers')), { code: 'ENOENT' });
+  await assert.rejects(stat(path.join(f.temp, 'state/owner/local-app.json')), { code: 'ENOENT' });
+});
+
+test('checkout repair, project file edits and lockfile repair recheck identity and busy state', async t => {
+  const f = await fixture(t);
+  await f.manager.runAction({ fullName, action: 'clone' });
+  let unlock, entered, running = true;
+  const wait = new Promise(resolve => { unlock = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const manager = createLocalRepoManager({ ...f.options, processManager: { isRunning: () => running },
+    projectInstaller: { ...f.options.projectInstaller, repairDependencies: async input => {
+      assert.deepEqual(input, { directory: f.directory, fullName });
+      entered();
+      await wait;
+      return { message: 'repaired', private: 'hidden' };
+    } } });
+  await assert.rejects(manager.repairDependencies('../other'), { statusCode: 400 });
+  await assert.rejects(manager.editFile(fullName, '../anything'), { statusCode: 400 });
+  await assert.rejects(manager.repairDependencies(fullName), /Stop/);
+  await assert.rejects(manager.runAction({ action: 'repair-lockfile', fullName }), /Stop/);
+  running = false;
+  const pending = manager.repairDependencies(fullName);
+  await started;
+  try {
+    await assert.rejects(manager.repairDependencies(fullName), /already running/);
+    await assert.rejects(manager.editFile(fullName, 'edit-config'), /already running/);
+    await assert.rejects(manager.runAction({ action: 'launch', fullName }), /already running/);
+  } finally { unlock(); }
+  assert.deepEqual(await pending, { message: 'repaired' });
+  await git(f.directory, 'remote', 'set-url', 'origin', 'https://github.com/other/project.git');
+  await assert.rejects(manager.repairDependencies(fullName), /origin/);
+  await assert.rejects(manager.editFile(fullName, 'edit-manifest'), /origin/);
+});
+
 test('unsupported repos remain source downloads instead of being reported as installed apps', async (t) => {
   const f = await fixture(t, { supported: false });
   await assert.rejects(f.manager.runAction({ fullName, action: 'install' }), /Source downloaded/);

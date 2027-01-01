@@ -37,9 +37,15 @@ window.createLauncher = function createLauncher(dashboard) {
   let discovering = false;
   const errors = new Map();
   const controlling = new Set();
+  const workspace = window.createWorkspaceTools?.({
+    ...dashboard, html, byId, dialog, body, notice, keyFor, active, appsRequest, button,
+    showDialog, report, renderApps, libraryOpen, redraw, save, invalidate, launched, failed,
+    control, profile, modesFor, lastError: key => errors.get(key), apps: () => apps, prefs: () => prefs, jobs: () => jobs,
+    current: generation => dialog.open && generation === dialogGeneration
+  });
 
   function save() {
-    try { settings.save(prefs); }
+    try { settings.save(prefs); workspace?.syncMenu(); }
     catch { showToast('Browser storage unavailable. Settings will last for this session.'); }
   }
 
@@ -116,21 +122,26 @@ window.createLauncher = function createLauncher(dashboard) {
       <div class="local-buttons">${button('save-profiles', 'Save names', key, { primary: true })}</div>`);
   }
 
-  function statusBlock(key, name, busy, native = false) {
+  function statusBlock(key, name, busy, native = false, linkId) {
     const job = jobs.get(key);
     const working = busy || controlling.has(key) || !localManagerReady();
     const message = errors.get(key) || (job?.status === 'failed' ? job.message : '');
     const stateName = errors.has(key) && !active(job) ? 'Failed' : native ? 'Opens in system'
+      : job?.checking ? 'Checking response…' : job?.ready ? 'Ready' : job?.url && job.ready === false ? 'Unverified'
       : ({ running: 'Running', starting: 'Starting', stopped: 'Stopped', failed: 'Failed' }[job?.status] || 'Stopped');
     return `<div class="app-runtime">
       <div class="local-buttons">
         ${name ? `<strong>${html(name)}</strong>` : ''}
-        <span class="badge ${active(job) ? 'ok' : message ? 'danger' : ''}">${stateName}</span>
+        <span class="badge ${job?.checking || job?.url && job.ready === false ? 'warn' : active(job) ? 'ok' : message ? 'danger' : ''}">${stateName}</span>
         ${active(job) && job.url ? button('open', 'Open', key, { disabled: working, primary: true }) : ''}
         ${active(job) ? button('restart', 'Restart', key, { disabled: working }) + button('stop', 'Stop', key, { disabled: working }) : ''}
       </div>
+      ${job?.url && job.ready === false ? `<p class="local-note">${html(job.message)}</p>` : ''}
       ${job?.url && job.message?.startsWith('Running. Open') ? `<p class="local-note">Open ${html(job.url)} in your browser.</p>` : ''}
       ${message ? `<div role="status" class="launch-error">${html(message)}</div>` : ''}
+      ${message || (job?.url && job.ready === false && !job.checking) ? `<div class="local-buttons">${native
+        ? button('pick-repair', 'Choose replacement…', linkId, { disabled: working })
+        : button(linkId ? 'linked-doctor' : 'doctor', 'Fix app', linkId || key, { disabled: working })}</div>` : ''}
       ${native ? '' : profileMenu(key, modesFor(key), working)}
     </div>`;
   }
@@ -150,9 +161,10 @@ window.createLauncher = function createLauncher(dashboard) {
     const checkout = repo.project?.canLaunch || repo.project?.ready || jobs.has(fullName);
     const both = linked && checkout;
     return [
-      linked ? statusBlock(keyFor(linked), both ? 'Linked' : '', busy, linked.kind === 'app') : '',
+      linked?.missing ? workspace?.repairNotice(linked) : linked ? statusBlock(keyFor(linked), both ? 'Linked' : '', busy, linked.kind === 'app', linked.id) : '',
       checkout && state.server.appLibrary ? statusBlock(fullName, both ? 'Checkout' : '', busy) : '',
-      repo.installed && state.local.gitAvailable && repo.state !== 'blocked' ? updateButton(fullName, busy) : ''
+      repo.installed && state.local.gitAvailable && repo.state !== 'blocked' ? updateButton(fullName, busy) : '',
+      workspace?.repoTools(repo, fullName, busy)
     ].join('');
   }
 
@@ -160,15 +172,17 @@ window.createLauncher = function createLauncher(dashboard) {
     const needle = byId('appSearch').value.trim().toLowerCase();
     const order = { custom: prefs.order, favorite: prefs.favorites, recent: prefs.recent }[prefs.sort] || [];
     const rank = new Map(order.map((key, index) => [key, index]));
-    return apps.filter(app => [app.name, app.fullName, app.target].some(value => value?.toLowerCase().includes(needle)))
+    return apps.filter(app => (!workspace || workspace.includes(keyFor(app))) &&
+      [app.name, app.fullName, app.target].some(value => value?.toLowerCase().includes(needle)))
       .sort((a, b) => (rank.get(keyFor(a)) ?? Infinity) - (rank.get(keyFor(b)) ?? Infinity) || a.name.localeCompare(b.name));
   }
 
   function renderApps(items) {
     if (items) apps = items;
     if (!libraryOpen()) return;
+    workspace?.drawCollections();
     const visible = sortedApps();
-    const custom = prefs.sort === 'custom' && !byId('appSearch').value.trim();
+    const custom = prefs.sort === 'custom' && !byId('appSearch').value.trim() && !workspace?.filtered();
     els.appList.innerHTML = visible.map((item, i) => {
       const key = keyFor(item);
       const checkout = item.kind === 'checkout';
@@ -185,10 +199,11 @@ window.createLauncher = function createLauncher(dashboard) {
             aria-label="Favorite ${html(title)}" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button>
         </div>
         ${checkout ? `<small>${detail}</small>` : ''}
-        ${statusBlock(key, '', busy, item.kind === 'app')}
-        ${checkout ? updateButton(key, busy) : ''}
+        ${item.missing ? workspace?.repairNotice(item) : statusBlock(key, '', busy, item.kind === 'app', item.id)}
+        ${checkout && !workspace?.gitUnavailable() ? updateButton(key, busy) : ''}
+        ${workspace?.appTools(item, busy) || ''}
         <div class="local-buttons app-actions">
-          ${active(jobs.get(key)) ? '' : `<button class="primary" type="button" data-app-action="${checkout ? 'launch' : 'launch-linked'}"
+          ${item.missing || active(jobs.get(key)) ? '' : `<button class="primary" type="button" data-app-action="${checkout ? 'launch' : 'launch-linked'}"
             data-id="${html(item.id)}" data-full-name="${html(item.fullName)}" ${busy || !localManagerReady() ? 'disabled' : ''}
             aria-label="Launch ${html(item.name)}">${icon('play')}Launch app</button>`}
           ${checkout ? '' : `<button type="button" data-app-action="unlink" data-id="${html(item.id)}" ${busy || active(jobs.get(key)) ? 'disabled' : ''}>Unlink</button>`}
@@ -301,10 +316,11 @@ window.createLauncher = function createLauncher(dashboard) {
   }
 
   function checkoutNames() {
+    if (workspace?.gitUnavailable()) return [];
     const known = state.repos.map(repo => state.local.repos.get(repo.fullName));
     return [...new Set([
       ...known.filter(repo => repo?.installed && repo.state !== 'blocked').map(repo => repo.fullName),
-      ...apps.filter(item => item.kind === 'checkout').map(item => item.fullName)
+      ...apps.filter(item => item.kind === 'checkout' && !item.missing).map(item => item.fullName)
     ])];
   }
 
@@ -321,6 +337,7 @@ window.createLauncher = function createLauncher(dashboard) {
     suggestions = suggestions.filter(item => !state.local.repos.get(item.fullName)?.linkedApp);
     const links = suggestions.length;
     const contents = !localManagerReady() ? '' : [
+      workspace?.gitUnavailable() ? workspace.guide('git') : '',
       running ? `<span class="badge ok">${running} active</span>` : '',
       links ? button('suggestions', `Review ${links} app ${links === 1 ? 'match' : 'matches'}`) : '',
       names.length ? button('check', 'Check for updates', '', { disabled: Boolean(checkPromise) }) : '',
@@ -490,8 +507,9 @@ window.createLauncher = function createLauncher(dashboard) {
           `<option value="${value}" ${prefs.checks === value ? 'selected' : ''}>${value ? 'Every ' + value + ' minutes' : 'Off'}</option>`).join('')}</select>
       </label>
       <p class="local-note">While the dashboard is open, check remote branches for downloaded repositories. These checks leave files, Git refs and dependencies untouched.</p>
+      ${workspace?.settingsPanel() || ''}
       <h3>Backup and restore</h3>
-      <p>Save preferences, app names, favorites, ordering and recent launches across this browser’s library, plus profile names and ${state.viewer ? `pins for ${html(state.viewer)}` : 'pins when signed in'}.</p>
+      <p>Save preferences, collections, app names, favorites, ordering and recent launches across this browser’s library, plus profile names and ${state.viewer ? `pins for ${html(state.viewer)}` : 'pins when signed in'}.</p>
       <p class="local-note">${state.server.appLibrary && localManagerReady() ?
         'Includes local app links and file paths. Keep the file private.' : 'Connect the app library to include local app links.'}
         Tokens, chat and repository caches are excluded.</p>
@@ -499,6 +517,7 @@ window.createLauncher = function createLauncher(dashboard) {
         ${button('choose-backup', 'Restore backup…')}
         <input id="restoreFile" class="hidden" type="file" accept=".json,application/json">
       </div>`);
+    workspace?.refreshMenu();
   }
 
   async function exportBackup() {
@@ -550,6 +569,7 @@ window.createLauncher = function createLauncher(dashboard) {
     }
     settings.save(data.library);
     prefs = data.library;
+    workspace?.restored();
     Object.assign(state, data.settings);
     saveSettings();
     syncControls();
@@ -578,12 +598,14 @@ window.createLauncher = function createLauncher(dashboard) {
       return;
     }
     syncPreferences();
+    workspace?.connected();
     if (!started && prefs.home && state.server.appLibrary && !libraryOpen()) els.libraryToggle.click();
     started = true;
     poll();
   }
 
   function reset() {
+    workspace?.reset();
     ++sessionGeneration;
     ++pollRequest;
     clearTimeout(pollTimer);
@@ -603,7 +625,7 @@ window.createLauncher = function createLauncher(dashboard) {
     sync();
   }
 
-  async function handleAction(action, key) {
+  async function handleAction(action, key, issue) {
     switch (action) {
       case 'close': dialog.close(); break;
       case 'stop': case 'restart': case 'open': return control(action, key);
@@ -655,6 +677,7 @@ window.createLauncher = function createLauncher(dashboard) {
       case 'backup': return exportBackup();
       case 'choose-backup': byId('restoreFile').click(); break;
       case 'restore': return restoreBackup();
+      default: return workspace?.handle(action, key, issue);
     }
   }
 
@@ -664,6 +687,7 @@ window.createLauncher = function createLauncher(dashboard) {
   }
 
   dialog.addEventListener('close', () => {
+    if (dialog.open) return;
     ++dialogGeneration;
     pendingBackup = null;
     reviewedUpdates = null;
@@ -707,7 +731,7 @@ window.createLauncher = function createLauncher(dashboard) {
     const target = event.target.closest('button[data-launcher]');
     if (!target || target.disabled) return;
     target.disabled = true;
-    try { await handleAction(target.dataset.launcher, target.dataset.key); }
+    try { await handleAction(target.dataset.launcher, target.dataset.key, target.dataset.issue); }
     catch (error) { report(error); }
     finally { target.disabled = false; }
   });

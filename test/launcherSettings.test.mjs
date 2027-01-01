@@ -77,3 +77,22 @@ test('restore rejects unsupported versions, arbitrary launch modes and invalid p
   mixed.library.profiles['owner/project'].args = ['SECRET'];
   assert.doesNotMatch(JSON.stringify(settings.parse(JSON.stringify(mixed))), /SECRET/);
 });
+
+test('collections use app IDs and names only, survive export and keep older backups readable', () => {
+  const { settings, library, state } = fixture();
+  library.collections = [
+    { name: 'Morning', keys: ['team/one', 'linked/two', 'team/one'], command: 'SECRET' },
+    { name: 'morning', keys: ['team/two'] },
+    { name: 'Bad path', keys: ['../../executable'] }
+  ];
+  settings.save(library);
+  const data = settings.backup(state, settings.read());
+  assert.doesNotMatch(JSON.stringify(data), /SECRET|command|Bad path/);
+  const restored = settings.parse(JSON.stringify(data)).library;
+  assert.equal(restored.collections.length, 1);
+  assert.deepEqual([...restored.collections[0].keys], ['team/one', 'linked/two']);
+  data.library.collections[0].keys.push('../invalid/name');
+  assert.throws(() => settings.parse(JSON.stringify(data)), /Invalid/);
+  delete data.library.collections;
+  assert.equal(settings.parse(JSON.stringify(data)).library.collections.length, 0);
+});

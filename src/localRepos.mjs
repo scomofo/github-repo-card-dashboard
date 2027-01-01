@@ -4,9 +4,13 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from '
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { createProjectInstaller, ProjectInstallError, withoutDashboardPort } from './projectInstall.mjs';
+import { ensureIdleCheckout, LocalRepoError, offlineOrigin, protectRestoredPaths, rollbackStore } from './checkoutSafety.mjs';
+import { checkoutStorage, systemTrash } from './checkoutStorage.mjs';
+import { editProjectFile } from './projectFiles.mjs';
 import { writeDiagnosticLog } from './diagnostics.mjs';
 import { dashboardProjectsRoot, isWindowsReservedName } from './platformPaths.mjs';
-const ACTIONS = new Set(['clone', 'update', 'open', 'terminal', 'install', 'update-app', 'launch', 'stash', 'repair-lockfile']);
+export { LocalRepoError };
+const ACTIONS = new Set(['clone', 'update', 'rollback', 'open', 'terminal', 'install', 'update-app', 'launch', 'stash', 'repair-lockfile']);
 const LOG_TAIL_BYTES = 64 * 1024;
 // Conventional favicon/logo locations, checked in order. SVG first: it scales
 // cleanly to card size. Only these relative paths are ever served as icons.
@@ -130,17 +134,6 @@ function execBounded(file, args, options) {
   });
 }
 
-export class LocalRepoError extends Error {
-  constructor(message, statusCode = 409, { cause, reasonCode, stage, exitCode } = {}) {
-    super(message, cause === undefined ? undefined : { cause });
-    this.name = 'LocalRepoError';
-    this.statusCode = statusCode;
-    if (reasonCode) this.reasonCode = reasonCode;
-    if (stage) this.stage = stage;
-    if (exitCode !== undefined) this.exitCode = exitCode;
-  }
-}
-
 export function validateFullName(value) {
   if (typeof value !== 'string' || value.length > 140) {
     throw new LocalRepoError('Choose a repository using its GitHub owner/name.', 400);
@@ -164,7 +157,7 @@ export function desktopTarget(action, directory, platform = process.platform) {
   if (platform === 'darwin') {
     return action === 'terminal'
       ? { file: '/usr/bin/open', args: ['-a', 'Terminal', directory] }
-      : { file: '/usr/bin/open', args: [directory] };
+      : { file: '/usr/bin/open', args: /\.app$/i.test(directory) ? ['-R', directory] : [directory] };
   }
   if (platform === 'win32') {
     if (action === 'open') return { file: 'explorer.exe', args: [directory] };
@@ -172,6 +165,27 @@ export function desktopTarget(action, directory, platform = process.platform) {
     return { file: 'cmd.exe', args: ['/d', '/s', '/c', 'start', '', '/d', directory, 'cmd', '/k'] };
   }
   return null;
+}
+
+export async function openProjectFolder(directory, { platform, env }) {
+  const target = desktopTarget('open', directory, platform);
+  if (!target) throw new LocalRepoError('Opening folders requires macOS or Windows.', 400);
+  try {
+    if (platform === 'win32') {
+      // Explorer may hand off the request to a running shell and return a
+      // nonzero exit code, or stay alive for the lifetime of the window.
+      await new Promise((resolve, reject) => {
+        const file = path.win32.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', target.file);
+        const child = spawn(file, target.args, { shell: false, stdio: 'ignore', detached: true, env });
+        child.once('error', reject);
+        child.once('spawn', () => { child.unref(); resolve(); });
+      });
+    } else {
+      await execBounded(target.file, target.args, { timeout: 10_000, maxBuffer: 64 * 1024, env });
+    }
+  } catch {
+    throw new LocalRepoError('Could not open this project folder. Check its location and permissions.', 502);
+  }
 }
 
 function githubName(url) {
@@ -274,11 +288,15 @@ export function createLocalRepoManager({
   timeoutMs = 120_000,
   platform = process.platform,
   remoteUrlForTests,
-  projectInstaller = createProjectInstaller({ platform }),
+  processManager,
+  trash,
+  openFolder = openProjectFolder,
+  projectInstaller = createProjectInstaller({ platform, processManager }),
   diagnosticsRoot = dashboardProjectsRoot(platform, process.env),
 } = {}) {
   const repoRoot = path.resolve(root);
   const logsRoot = path.resolve(diagnosticsRoot);
+  const checkpoints = rollbackStore(logsRoot);
   const locks = new Set();
   const cache = new Map();
   let gitCheck;
@@ -293,21 +311,22 @@ export function createLocalRepoManager({
     '-c', 'submodule.recurse=false', '-c', 'http.followRedirects=false',
     '-c', 'protocol.ext.allow=never', '-c', `protocol.file.allow=${remoteUrlForTests ? 'always' : 'never'}`,
   ];
+  const moveToTrash = trash ?? systemTrash(platform, env);
 
-  async function git(args, cwd, { allowedFailure = false, timeout = timeoutMs } = {}) {
+  async function git(args, cwd, { allowedFailure = false, timeout = timeoutMs, raw = false } = {}) {
     try {
       const result = await execBounded('git', [...gitOptions, ...args], {
         cwd, env, timeout, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true,
       });
-      return result.stdout.trim();
+      return raw ? result.stdout : result.stdout.trim();
     } catch (error) {
       if (allowedFailure && error.code === 1) return null;
       throw classifyLocalRepoFailure(error, { stage: gitStage(args), gitProcess: true });
     }
   }
 
-  async function gitAvailable() {
-    if (!gitCheck || Date.now() - gitCheck.at > 30_000) {
+  async function gitAvailable(refresh = false) {
+    if (refresh || !gitCheck || Date.now() - gitCheck.at > 30_000) {
       try {
         await git(['--version']);
         gitCheck = { at: Date.now(), value: true };
@@ -328,12 +347,22 @@ export function createLocalRepoManager({
     return existingDirectory(repoPath(fullName));
   }
 
-  async function verifiedCheckout(fullName) {
+  async function checkoutDirectory(fullName) {
     const directory = repoPath(fullName);
     if (!await locationExists(fullName)) throw new LocalRepoError('Install this repository first.', 404);
     if (!await existingDirectory(path.join(directory, '.git'))) {
       throw new LocalRepoError('This folder is not a standalone Git checkout. Move it aside or use Terminal to inspect it.');
     }
+    return directory;
+  }
+
+  function matchesOrigin(fullName, value) {
+    const expected = remoteUrlForTests?.(fullName);
+    return value && !value.includes('\n') && (expected ? value === expected : githubName(value) === fullName.toLowerCase());
+  }
+
+  async function verifiedCheckout(fullName) {
+    const directory = await checkoutDirectory(fullName);
     const actual = await realpath(directory);
     const top = await git(['rev-parse', '--show-toplevel'], directory);
     if (await realpath(top) !== actual) throw new LocalRepoError('This folder belongs to a different Git checkout.');
@@ -343,9 +372,7 @@ export function createLocalRepoManager({
     }
     const configured = await git(['config', '--get-all', 'remote.origin.url'], directory, { allowedFailure: true });
     const resolved = await git(['remote', 'get-url', '--all', 'origin'], directory).catch(() => null);
-    const expected = remoteUrlForTests?.(fullName);
-    const matches = (value) => value && !value.includes('\n') && (expected ? value === expected : githubName(value) === fullName.toLowerCase());
-    if (!matches(configured) || !matches(resolved)) {
+    if (!matchesOrigin(fullName, configured) || !matchesOrigin(fullName, resolved)) {
       throw new LocalRepoError('The folder’s origin does not match this GitHub repository. Correct its origin in Terminal before updating.');
     }
     return { directory, remote: resolved };
@@ -353,6 +380,69 @@ export function createLocalRepoManager({
 
   async function verifyRepository(fullName) {
     return (await verifiedCheckout(fullName)).directory;
+  }
+
+  // Never fall back on a failed origin or worktree check when Git is present.
+  // Without Git, only previously installed or explicitly launched apps qualify.
+  async function launchDirectory(fullName, available) {
+    if (available) return verifyRepository(fullName);
+    const directory = await checkoutDirectory(fullName);
+    if (await realpath(directory) !== path.join(await realpath(repoRoot), fullName) ||
+      !matchesOrigin(fullName, await offlineOrigin(directory).catch(() => null))) {
+      throw new LocalRepoError('Git is unavailable and the checkout’s location or origin could not be verified. Restore Git before launching.');
+    }
+    if (!await projectInstaller.isTrusted?.({ directory, fullName })) {
+      throw new LocalRepoError('Restore Git to verify this app before its first launch on this computer.');
+    }
+    return directory;
+  }
+
+  async function doctor(fullName) {
+    validateFullName(fullName);
+    const directory = await launchDirectory(fullName, await gitAvailable(true));
+    return projectInstaller.doctor({ fullName, directory });
+  }
+
+  async function projectAction(fullName, operation) {
+    const key = validateFullName(fullName).toLowerCase();
+    if (locks.has(key)) throw new LocalRepoError('An operation is already running for this repository. Wait for it to finish.');
+    locks.add(key);
+    try {
+      const directory = await launchDirectory(fullName, await gitAvailable(true));
+      return await operation(directory);
+    } finally {
+      cache.delete(key);
+      locks.delete(key);
+    }
+  }
+
+  async function repairDependencies(fullName) {
+    return projectAction(fullName, async directory => {
+      if (running(fullName, directory)) throw new LocalRepoError('Stop the app before reinstalling dependencies.');
+      const { message } = await projectInstaller.repairDependencies({ fullName, directory });
+      return { message };
+    });
+  }
+
+  async function editFile(fullName, action) {
+    if (!['edit-config', 'edit-manifest'].includes(action)) throw new LocalRepoError('Select a project file to edit.', 400);
+    return projectAction(fullName, directory => editProjectFile({ directory, action, platform, env }));
+  }
+
+  async function storage({ action, fullName, items } = {}) {
+    const key = validateFullName(fullName).toLowerCase();
+    if (locks.has(key)) throw new LocalRepoError('An operation is already running for this repository. Wait for it to finish.');
+    locks.add(key);
+    try {
+      if (!await gitAvailable()) throw gitCheck.error;
+      return await checkoutStorage({ action, fullName, items }, { verifyRepository, git, running, trash: moveToTrash });
+    } catch (error) {
+      if (error instanceof LocalRepoError) throw error;
+      throw new LocalRepoError('Could not inspect checkout storage. Check folder permissions and scan again.');
+    } finally {
+      if (action === 'clean') cache.delete(key);
+      locks.delete(key);
+    }
   }
 
   /** Project's own app icon: the first favicon/logo candidate that is a real,
@@ -372,7 +462,7 @@ export function createLocalRepoManager({
 
   function emptyStatus(fullName) {
     return { fullName, path: null, installed: false, verified: false, state: 'not-installed', branch: null, dirty: false,
-      ahead: 0, behind: 0, project: null, icon: false, message: 'Source has not been downloaded to this computer.' };
+      ahead: 0, behind: 0, project: null, rollback: null, icon: false, message: 'Source has not been downloaded to this computer.' };
   }
 
   async function inspect(fullName) {
@@ -380,16 +470,18 @@ export function createLocalRepoManager({
     try {
       if (!await locationExists(fullName)) return base;
       base.installed = true;
-      const directory = await verifyRepository(fullName);
+      const available = await gitAvailable();
+      const directory = await launchDirectory(fullName, available);
       // Launching an existing checkout only requires a verified location and
       // origin. A detached HEAD or missing upstream still blocks updates.
       base.verified = true;
-      base.icon = (await findProjectIcon(directory)) !== null;
+      base.icon = available && (await findProjectIcon(directory)) !== null;
       try { base.project = await projectInstaller.describe({ directory, fullName }); }
       catch (error) {
         base.project = { kind: 'unsupported', supported: false, ready: false,
           message: error instanceof ProjectInstallError ? error.message : 'Project setup could not be inspected. Check the project README.' };
       }
+      if (!available) return { ...base, state: 'blocked', message: 'Git is unavailable. A previously trusted app can launch, but updates require Git.' };
       const output = await git(['status', '--porcelain=v2', '--branch', '--untracked-files=normal', '-z'], directory);
       const records = output.split('\0').filter(Boolean);
       const header = (name) => records.find((record) => record.startsWith(`# branch.${name} `))?.slice(name.length + 10);
@@ -400,6 +492,7 @@ export function createLocalRepoManager({
       if (counts) { base.ahead = Number(counts[1]); base.behind = Number(counts[2]); }
       if (head === '(detached)') return { ...base, state: 'blocked', message: 'Detached HEAD. Select a branch in Terminal before updating.' };
       if (header('oid') === '(initial)') return { ...base, state: 'blocked', message: 'This repository has no local commits yet. Create or fetch its first branch in Terminal.' };
+      base.rollback = await checkpoints.read(fullName, directory, base.branch, header('oid'));
       if (base.dirty) return { ...base, state: 'dirty', message: 'Local changes or untracked files need attention. Commit or move them in Terminal before updating.' };
       await upstream(directory, base.branch);
       if (base.ahead && base.behind) return { ...base, state: 'diverged', message: 'Local and remote history have diverged. Resolve this in Terminal; your commits will be preserved.' };
@@ -589,6 +682,7 @@ export function createLocalRepoManager({
       throw new LocalRepoError('This checkout is source-only. Choose Install locally to enable app updates, or Update source only to fetch code without running setup.');
     }
     const target = await upstream(directory, before.branch);
+    const previous = await git(['rev-parse', '--verify', 'HEAD'], directory);
     // Only the tracked origin branch is fetched. Preserve local work and ignore
     // repository settings that would stash, squash or execute Git hooks.
     await git(['fetch', '--no-tags', '--no-recurse-submodules', '--upload-pack=git-upload-pack', 'origin', `+${target.remoteRef}:${target.tracking}`], directory);
@@ -596,8 +690,60 @@ export function createLocalRepoManager({
     if (afterFetch.dirty || afterFetch.state === 'blocked' || afterFetch.state === 'diverged' || afterFetch.branch !== before.branch) {
       throw new LocalRepoError(afterFetch.branch !== before.branch ? 'The checked-out branch changed during the update. Retry after finishing your Terminal operation.' : afterFetch.message);
     }
-    await git(['merge', '--ff-only', '--no-edit', '--no-autostash', '--no-squash', '--no-overwrite-ignore', target.tracking], directory);
-    return afterFetch.behind ? `Updated ${fullName} with a fast-forward. Your local work was preserved.` : `${fullName} is up to date with its tracked branch. Local commits were preserved.`;
+    const incoming = await git(['rev-parse', '--verify', target.tracking], directory);
+    if (incoming === previous || await git(['merge-base', '--is-ancestor', incoming, previous], directory, { allowedFailure: true }) !== null) {
+      return `${fullName} is up to date with its tracked branch. Local commits were preserved.`;
+    }
+    const checkpoint = { from: incoming, to: previous, branch: before.branch, managed: requireManaged };
+    await checkpoints.record(fullName, directory, checkpoint, async () => {
+      if (await git(['symbolic-ref', '--quiet', 'HEAD'], directory) !== 'refs/heads/' + before.branch ||
+          await git(['rev-parse', '--verify', 'HEAD'], directory) !== previous) {
+        throw new LocalRepoError('The branch or commit changed during the update. Check your checkout before retrying.');
+      }
+      await git(['merge', '--ff-only', '--no-edit', '--no-autostash', '--no-squash', '--no-overwrite-ignore', incoming], directory);
+    });
+    return `Updated ${fullName} with a fast-forward. Your local work was preserved.`;
+  }
+
+  function running(fullName, directory) {
+    return Boolean(processManager?.isRunning?.(fullName, directory));
+  }
+
+  async function rollback(fullName, from, to) {
+    const directory = await verifyRepository(fullName);
+    const current = await inspect(fullName);
+    if (current.dirty || current.state === 'blocked') throw new LocalRepoError(current.message);
+    const saved = current.rollback;
+    if (!saved) throw new LocalRepoError('No rollback point matches this checkout, branch and commit.');
+    if ((from !== undefined || to !== undefined) && (saved.from !== from || saved.to !== to)) {
+      throw new LocalRepoError('The rollback point changed. Review the current version before rolling back.');
+    }
+    if (saved.managed && !current.project?.managed) {
+      throw new LocalRepoError('The previous app installation could not be verified. Check the app setup record.');
+    }
+    await ensureIdleCheckout(directory);
+    if (await git(['merge-base', '--is-ancestor', saved.to, saved.from], directory, { allowedFailure: true }) === null) {
+      throw new LocalRepoError('The rollback point does not belong to the current branch history.');
+    }
+    await protectRestoredPaths(directory, saved, git);
+    if (await git(['symbolic-ref', '--quiet', 'HEAD'], directory) !== 'refs/heads/' + saved.branch ||
+      await git(['rev-parse', '--verify', 'HEAD'], directory) !== saved.from) {
+      throw new LocalRepoError('The branch or commit changed. Refresh the checkout before trying again.');
+    }
+    if (running(fullName, directory)) throw new LocalRepoError('Stop the running app before rolling back.');
+    await git(['reset', '--keep', '--no-recurse-submodules', saved.to], directory);
+    await checkpoints.clear(fullName);
+    if (saved.managed) {
+      try { await installProject(fullName); }
+      catch (error) {
+        if (error instanceof ProjectInstallError || error instanceof LocalRepoError) {
+          error.message = 'Source rolled back. Setup failed. Retry Install locally. ' + error.message;
+          throw error;
+        }
+        throw new LocalRepoError('Source rolled back. Setup failed. Retry Install locally.');
+      }
+    }
+    return `Restored ${fullName} to ${saved.to.slice(0, 8)}.` + (saved.managed ? ' App setup completed.' : ' Source only.');
   }
 
   async function stashRepository(fullName) {
@@ -642,16 +788,18 @@ export function createLocalRepoManager({
     return projectInstaller.install({ directory, fullName });
   }
 
-  async function runAction({ fullName, action, profile } = {}) {
+  async function runAction({ fullName, action, profile, from, to } = {}) {
     validateFullName(fullName);
-    if (!ACTIONS.has(action)) throw new LocalRepoError('Choose install, update app, launch, download source, update source, stash, repair lockfile, Finder, or Terminal.', 400);
+    if (!ACTIONS.has(action)) throw new LocalRepoError('Choose install, update app, launch, download source, update source, rollback, stash, repair lockfile, Finder, or Terminal.', 400);
     const key = fullName.toLowerCase();
     if (locks.has(key)) throw new LocalRepoError('An operation is already running for this repository. Wait for it to finish.');
     locks.add(key);
     cache.delete(key);
     let stage = 'local-files';
     try {
-      if (!await gitAvailable()) throw gitCheck.error;
+      const offlineAllowed = ['launch', 'open', 'repair-lockfile'].includes(action);
+      const available = await gitAvailable(offlineAllowed);
+      if (!available && !offlineAllowed) throw gitCheck.error;
       const directory = repoPath(fullName);
       let message;
       if (action === 'install') {
@@ -669,8 +817,10 @@ export function createLocalRepoManager({
           if (error instanceof ProjectInstallError) error.message = `Source update completed. App setup did not finish: ${error.message}`;
           throw error;
         }
+      } else if (action === 'rollback') {
+        message = await rollback(fullName, from, to);
       } else if (action === 'launch') {
-        await verifyRepository(fullName);
+        await launchDirectory(fullName, available);
         stage = 'launch';
         const result = await projectInstaller.launch({ directory, fullName, profile });
         message = result.message || `Opened the launcher for ${fullName}.`;
@@ -682,17 +832,20 @@ export function createLocalRepoManager({
         stage = 'stash';
         message = await stashRepository(fullName);
       } else if (action === 'repair-lockfile') {
-        await verifyRepository(fullName);
+        await launchDirectory(fullName, available);
+        if (running(fullName, directory)) throw new LocalRepoError('Stop the app before repairing its lockfile.');
         stage = 'install';
         const repaired = await projectInstaller.repairLockfile({ directory, fullName });
         message = repaired.message;
+      } else if (action === 'open') {
+        await launchDirectory(fullName, available);
+        await openFolder(directory, { platform, env });
+        message = `Opened ${fullName} in ${platform === 'win32' ? 'Explorer' : 'Finder'}.`;
       } else {
         await verifyRepository(fullName);
         const target = desktopTarget(action, directory, platform);
-        if (!target) throw new LocalRepoError('Opening the folder or a terminal is available when this dashboard runs on macOS or Windows.', 400);
-        const openerName = platform === 'win32'
-          ? (action === 'terminal' ? 'Command Prompt' : 'Explorer')
-          : (action === 'terminal' ? 'Terminal' : 'Finder');
+        if (!target) throw new LocalRepoError('Opening a terminal requires macOS or Windows.', 400);
+        const openerName = platform === 'win32' ? 'Command Prompt' : 'Terminal';
         try { await execBounded(target.file, target.args, { timeout: 10_000, maxBuffer: 64 * 1024, env }); }
         catch { throw new LocalRepoError(`${openerName} could not open this folder. Open the displayed repository path manually.`, 502); }
         message = `Opened ${fullName} in ${openerName}.`;
@@ -746,5 +899,6 @@ export function createLocalRepoManager({
     return { bytes, contentType: ICON_CONTENT_TYPES[path.extname(candidate)] };
   }
 
-  return { root: repoRoot, status, checkUpdates, previewUpdate, runAction, readLog, readIcon };
+  return { root: repoRoot, status, checkUpdates, previewUpdate, runAction, readLog, readIcon, doctor, storage,
+    repairDependencies, editFile };
 }

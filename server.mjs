@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createLocalRepoManager } from './src/localRepos.mjs';
 import { createProcessManager } from './src/processManager.mjs';
 import { createProjectInstaller } from './src/projectInstall.mjs';
+import { createDesktopMenu } from './src/desktopMenu.mjs';
 import { createAppLibrary } from './src/appLibrary.mjs';
 
 import {
@@ -23,14 +24,21 @@ const openaiModel = process.env.OPENAI_MODEL || 'gpt-5.4-mini';
 export function createDashboardServer({
   processManager = createProcessManager(),
   projectInstaller = createProjectInstaller({ processManager }),
-  localManager = createLocalRepoManager({ projectInstaller }),
-  appLibrary = createAppLibrary({ processManager, repoRoot: localManager.root, installer: projectInstaller })
+  localManager = createLocalRepoManager({ projectInstaller, processManager }),
+  appLibrary = createAppLibrary({ processManager, repoRoot: localManager.root, installer: projectInstaller }),
+  dashboardUpdater, desktopMenu
 } = {}) {
   const csrfToken = randomBytes(32).toString('hex');
+  let activeRequests = 0;
+  let applying = false;
+  let menuReady;
+  const menu = desktopMenu || createDesktopMenu({ localManager, appLibrary, processManager, canAct: () => !applying });
   const server = http.createServer(async (request, response) => {
+    let counted = false;
     try {
       // A local service with filesystem access must reject foreign Host/Origin headers.
       validateLocalRequest(request, server.address()?.port);
+      if (applying) throw requestError(503, 'Dashboard update in progress. Reopen the dashboard when it finishes.');
 
       if (request.url?.startsWith('/api/local/')) {
         if (request.method !== 'POST') {
@@ -39,7 +47,44 @@ export function createDashboardServer({
         }
         requireSessionToken(request, csrfToken);
         const body = await readJson(request);
-        if (request.url === '/api/local/status') {
+        if (applying) throw requestError(503, 'An update is in progress.');
+        if (request.url === '/api/local/dashboard-update' && body.action === 'apply') {
+          if (activeRequests || menu.isBusy() || processManager.list().some(job => ['running', 'starting'].includes(job.status))) {
+            throw requestError(409, 'Stop active projects and wait for other dashboard operations to finish before updating.');
+          }
+          applying = true;
+        }
+        counted = true;
+        activeRequests++;
+        if (request.url === '/api/local/dashboard-update') {
+          let applied = false;
+          try {
+            dashboardUpdater ??= (await import('./src/dashboardUpdater.mjs')).createDashboardUpdater();
+            const result = await dashboardUpdater.request({ action: body.action, revision: body.revision });
+            if (body.action === 'apply' && result.updated) {
+              applied = true;
+              // The next launch reads the complete new runtime. Close even if
+              // the browser disconnected while the upgrade was in progress.
+              server.close();
+            }
+            sendJson(response, 200, result);
+          } finally {
+            if (body.action === 'apply' && !applied) applying = false;
+          }
+        } else if (request.url === '/api/local/menu') {
+          await menuReady;
+          sendJson(response, 200, await menu.request({ action: body.action, items: body.items }));
+        } else if (request.url === '/api/local/doctor') {
+          sendJson(response, 200, await localManager.doctor(body.fullName));
+        } else if (request.url === '/api/local/fix') {
+          if (body.action === 'repair-dependencies') {
+            sendJson(response, 200, await localManager.repairDependencies(body.fullName));
+          } else if (['edit-config', 'edit-manifest'].includes(body.action)) {
+            sendJson(response, 200, await localManager.editFile(body.fullName, body.action));
+          } else throw requestError(400, 'Choose a supported fix.');
+        } else if (request.url === '/api/local/storage') {
+          sendJson(response, 200, await localManager.storage({ action: body.action, fullName: body.fullName, items: body.items }));
+        } else if (request.url === '/api/local/status') {
           const status = await localManager.status(body.repos);
           // A broken link file must not disable the Git manager.
           const repos = await appLibrary.attach(status.repos).catch(() => null);
@@ -48,9 +93,14 @@ export function createDashboardServer({
           const { action, fullName, id } = body;
           const input = { action, fullName, id };
           if (action === 'discover') input.repos = body.repos;
+          if (action === 'repair') input.suggestionId = body.suggestionId;
           if (action === 'restore-links') input.links = body.links;
           if (action === 'launch-linked') Object.assign(input, launchProfile(body));
-          sendJson(response, 200, await appLibrary.request(input));
+          const result = await appLibrary.request(input);
+          sendJson(response, 200, result);
+          if (menu.status().running && ['link-app', 'link-folder', 'locate-checkout', 'unlink', 'confirm-link', 'relink', 'repair', 'restore-links'].includes(action)) {
+            menu.refresh().catch(() => {});
+          }
         } else if (request.url === '/api/local/processes') {
           const { action, key } = body;
           if (action === 'list') sendJson(response, 200, { processes: processManager.list() });
@@ -64,7 +114,9 @@ export function createDashboardServer({
         } else if (request.url === '/api/local/action') {
           // Only these fields cross into Git; browser credentials are never forwarded.
           sendJson(response, 200, await localManager.runAction({
-            fullName: body.fullName, action: body.action, ...(body.action === 'launch' ? launchProfile(body) : {})
+            fullName: body.fullName, action: body.action,
+            ...(body.action === 'launch' ? launchProfile(body) : {}),
+            ...(body.action === 'rollback' ? { from: body.from, to: body.to } : {})
           }));
         } else if (request.url === '/api/local/log') {
           // Live tail of the install log while an install or update-app runs.
@@ -95,7 +147,7 @@ export function createDashboardServer({
       if (request.method === 'GET' && request.url === '/api/health') {
         sendJson(response, 200, {
           ok: true, app: 'repo-dashboard', localRepos: true, projectInstall: true, csrfToken,
-          platform: process.platform, appLibrary: appLibrary.supported, pid: process.pid, runtime: root,
+          platform: process.platform, appLibrary: appLibrary.supported, desktopMenu: { supported: menu.status().supported }, pid: process.pid, runtime: root,
           openai: Boolean(openaiApiKey), model: openaiApiKey ? openaiModel : ''
         });
         return;
@@ -113,9 +165,13 @@ export function createDashboardServer({
       if (status === 500) console.error('Dashboard request failed.');
       sendJson(response, status, { error: status === 500 ? 'Unexpected server error' : error.message,
         ...(error.code === 'SESSION_EXPIRED' ? { code: 'SESSION_EXPIRED' } : {}) });
+    } finally {
+      if (counted) activeRequests--;
     }
   });
+  server.once('listening', () => { menuReady = menu.init(server.address().port).catch(() => {}); });
   server.once('close', () => {
+    menu.shutdown();
     processManager.shutdown().catch(() => console.warn('Could not stop all dashboard processes.'));
   });
   server.requestTimeout = 30_000;
@@ -289,7 +345,8 @@ async function serveStatic(request, response) {
   const pathname = url.pathname === '/' ? '/index.html' : url.pathname;
   // Explicit public assets only: never expose .git, source, scripts, or local config.
   const publicFiles = new Set(['/index.html', '/favicon.png', '/app-icon.png', '/assets/icons/app-icon.png',
-    '/assets/launcher.js', '/assets/launcher.css', '/assets/launcherSettings.js']);
+    '/assets/launcher.js', '/assets/launcher.css', '/assets/launcherSettings.js',
+    '/assets/workspaceTools.js', '/assets/workspaceTools.css']);
   if (!publicFiles.has(pathname)) {
     response.writeHead(404);
     response.end('Not found');

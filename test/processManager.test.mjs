@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createProcessManager, launchFailure } from '../src/processManager.mjs';
+import { checkLocalUrl } from '../src/projectHealth.mjs';
 import { createProjectInstaller } from '../src/projectInstall.mjs';
 
-async function fixture(t, key = 'team/demo', autoOpen = false) {
+async function fixture(t, key = 'team/demo', autoOpen = false, healthTimeoutMs) {
   const root = await mkdtemp(path.join(tmpdir(), 'dashboard process '));
   const directory = path.join(root, 'local project');
   await mkdir(directory);
   const opened = [];
-  const manager = createProcessManager({ openUrl: url => opened.push(url), runningDelayMs: 100 });
+  const manager = createProcessManager({ openUrl: url => opened.push(url), runningDelayMs: 100, healthTimeoutMs });
   t.after(async () => {
     await manager.shutdown();
     await rm(root, { recursive: true, force: true });
@@ -39,6 +41,13 @@ async function fixture(t, key = 'team/demo', autoOpen = false) {
   return { manager, env, key, opened, directory, write, describe, launch, stateWhen };
 }
 
+async function localServer(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise((resolve, reject) => server.on('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return 'http://127.0.0.1:' + server.address().port + '/';
+}
+
 test('static app lifecycle exposes only a dashboard-owned, live loopback server', async t => {
   const f = await fixture(t, 'linked/01020304');
   await f.write('index.html', 'owned site');
@@ -47,8 +56,12 @@ test('static app lifecycle exposes only a dashboard-owned, live loopback server'
   assert.deepEqual(f.manager.list(), []);
   const result = await f.launch();
   assert.equal(result.process.status, 'starting');
+  assert.ok(f.manager.isRunning('team/other', f.directory));
   const running = await f.stateWhen(item => item.url);
   assert.equal(running.status, 'running');
+  assert.ok(running.ready);
+  assert.equal(running.checking, false);
+  assert.ok(f.manager.isRunning(f.key.toUpperCase()));
   assert.equal(await (await fetch(running.url)).text(), 'owned site');
   assert.deepEqual(f.opened, [], 'NO_OPEN suppresses automatic browser opening');
   await f.manager.open(f.key);
@@ -58,6 +71,7 @@ test('static app lifecycle exposes only a dashboard-owned, live loopback server'
   await assert.rejects(f.manager.open('unrelated/repo'), { statusCode: 404 });
   const [first, second] = await Promise.all([f.manager.stop(f.key), f.manager.stop(f.key)]);
   assert.equal(first.status, 'stopped');
+  assert.equal(f.manager.isRunning(f.key, f.directory), false);
   assert.deepEqual(first, second);
   assert.equal(f.manager.list()[0].url, undefined);
   await assert.rejects(fetch(running.url));
@@ -148,7 +162,9 @@ test('Godot editor runs without a main scene, while a game uses its own profile'
 test('a child without a URL is tracked and only its own dashboard can stop it', async t => {
   const f = await fixture(t);
   f.manager.start({ key: f.key, cwd: f.directory, file: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] });
-  await f.stateWhen(item => item.status === 'running');
+  const running = await f.stateWhen(item => item.status === 'running');
+  assert.equal(running.ready, false);
+  assert.equal(running.checking, false);
   const other = createProcessManager();
   await assert.rejects(other.stop(f.key), { statusCode: 404 });
   await assert.rejects(f.manager.open(f.key), /no active local URL/);
@@ -160,17 +176,74 @@ test('a child without a URL is tracked and only its own dashboard can stop it', 
 
 test('automatic opening ignores remote addresses, strips sensitive URL fields from the UI and runs once', async t => {
   const f = await fixture(t);
+  let healthy = false;
+  let attempts = 0;
+  const url = await localServer(t, (req, res) => {
+    attempts++;
+    res.writeHead(healthy && req.url === '/home?token=secret' ? 200 : 503).end();
+  });
   const code = [
     "console.log('external https://example.invalid/');",
-    "console.log('local http://127.0.0.1:4000/home?token=secret#private');",
+    "console.log('local " + url + "home?token=secret#private');",
     "console.log('other http://localhost:4100/');",
     'setInterval(() => {}, 1000);'
   ].join('\n');
   f.manager.start({ key: f.key, cwd: f.directory, file: process.execPath, args: ['-e', code] });
+  const checking = await f.stateWhen(job => job.checking && attempts > 0);
+  assert.equal(checking.ready, false);
+  assert.equal(checking.url, undefined);
+  assert.deepEqual(f.opened, []);
+  healthy = true;
   const item = await f.stateWhen(job => job.url);
-  assert.equal(item.url, 'http://127.0.0.1:4000/');
-  assert.deepEqual(f.opened, ['http://127.0.0.1:4000/home?token=secret#private']);
+  assert.ok(item.ready);
+  assert.ok(attempts >= 2);
+  assert.equal(item.url, url);
+  assert.deepEqual(f.opened, [url + 'home?token=secret#private']);
   await f.manager.stop(f.key);
+});
+
+test('redirects stay unverified, never auto-open or follow Location, and allow manual Open', async t => {
+  const f = await fixture(t, 'team/login', true, 350);
+  const visited = [];
+  const url = await localServer(t, (req, res) => {
+    visited.push(req.url);
+    res.writeHead(302, { Location: '/other' }).end();
+  });
+  f.manager.start({ key: f.key, cwd: f.directory, file: process.execPath,
+    args: ['-e', "console.log('" + url + "login'); setInterval(() => {}, 1000);"] });
+  const item = await f.stateWhen(job => job.url);
+  assert.equal(item.ready, false);
+  assert.match(item.message, /unverified/);
+  assert.deepEqual(f.opened, []);
+  assert.equal((await f.manager.open(f.key)).ready, false);
+  assert.deepEqual(f.opened, [url + 'login']);
+  assert.deepEqual([...new Set(visited)], ['/login']);
+});
+
+test('health checks reject external addresses and credentials, bound unresponsive hosts and fall back from unsupported HEAD', async t => {
+  const requests = [];
+  const url = await localServer(t, (req, res) => {
+    requests.push(req.method);
+    if (req.url !== '/hang') res.writeHead(req.method === 'HEAD' ? 405 : 204).end();
+  });
+  assert.equal(await checkLocalUrl(url.replace('127.0.0.1', 'example.invalid')), false);
+  assert.equal(await checkLocalUrl(url.replace('127.0.0.1', 'secret@127.0.0.1')), false);
+  assert.equal(await checkLocalUrl(url.replace('127.0.0.1', 'localhost')), true);
+  assert.deepEqual(requests, ['HEAD', 'GET']);
+  assert.equal(await checkLocalUrl(url + 'hang', { timeoutMs: 100 }), false);
+});
+
+test('stopping a process cancels startup health checks without a late browser launch', async t => {
+  const f = await fixture(t);
+  let pending;
+  const url = await localServer(t, (_req, res) => { pending = res; });
+  f.manager.start({ key: f.key, cwd: f.directory, file: process.execPath,
+    args: ['-e', "console.log('" + url + "'); setInterval(() => {}, 1000);"] });
+  await f.stateWhen(job => job.checking && pending);
+  await f.manager.stop(f.key);
+  pending.end();
+  assert.equal(f.manager.list()[0].checking, false);
+  assert.deepEqual(f.opened, []);
 });
 
 test('an occupied URL in an error message does not open the existing server', async t => {

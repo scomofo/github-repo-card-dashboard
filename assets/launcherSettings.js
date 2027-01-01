@@ -8,6 +8,21 @@ window.launcherSettings = (() => {
   const unique = (values, test) => Array.isArray(values) ? [...new Set(values.filter(test))].slice(0, 5000) : [];
   const pick = (values, value) => values.includes(value) ? value : values[0];
 
+  function collections(raw) {
+    const list = [];
+    const names = new Set();
+    for (const group of Array.isArray(raw) ? raw : []) {
+      const name = validLabel(group?.name) && group.name.trim();
+      if (!name || names.has(name.toLowerCase())) continue;
+      const keys = unique(group.keys, isKey).slice(0, 50);
+      if (!keys.length) continue;
+      list.push({ name, keys });
+      names.add(name.toLowerCase());
+      if (list.length >= 100) break;
+    }
+    return list;
+  }
+
   function normalize(raw) {
     const profiles = {};
     for (const [key, profile] of Object.entries(raw?.profiles || {})) {
@@ -22,6 +37,7 @@ window.launcherSettings = (() => {
       home: raw?.home === true,
       checks: pick([0, 15, 30, 60], raw?.checks),
       sort: pick(['custom', 'favorite', 'recent', 'name'], raw?.sort),
+      collections: collections(raw?.collections),
       order: unique(raw?.order, isKey),
       favorites: unique(raw?.favorites, isKey),
       recent: unique(raw?.recent, isKey).slice(0, 100),
@@ -70,6 +86,9 @@ window.launcherSettings = (() => {
       !['home', 'sort', 'checks'].every(key => data.library[key] === clean.library[key]) ||
       !['order', 'favorites', 'recent'].every(key => Array.isArray(data.library[key]) &&
         data.library[key].length === clean.library[key].length) ||
+      (data.library.collections !== undefined && (!Array.isArray(data.library.collections)
+        || data.library.collections.length !== clean.library.collections.length
+        || data.library.collections.some((group, i) => group.keys.length !== clean.library.collections[i].keys.length))) ||
       !data.library.profiles || typeof data.library.profiles !== 'object' || Array.isArray(data.library.profiles) ||
       Object.entries(data.library.profiles).some(([key, profile]) => !isKey(key) || !Object.hasOwn(modes, profile?.mode)
         || !profile.labels || typeof profile.labels !== 'object' || Array.isArray(profile.labels)
