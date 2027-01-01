@@ -1275,26 +1275,38 @@
     }
 
     .local-panel {
-      padding: 22px;
-      margin: 8px 0 20px;
+      padding: 12px 16px;
+      margin: 0 0 12px;
       border: 1px solid var(--border);
       border-top: 3px solid var(--accent);
       border-radius: var(--radius);
       background: var(--panel);
       box-shadow: var(--shadow-sm);
     }
-    .local-heading, .local-toolbar, .local-state-row, .local-buttons {
+    .local-heading, .local-toolbar, .local-state-row, .local-buttons, .app-row {
       display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
     }
-    .local-heading { justify-content: space-between; align-items: flex-start; }
-    .local-heading h2 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.03em; }
+    .local-heading, .app-row { justify-content: space-between; }
+    .local-heading h2 { margin: 0; font-size: 16px; letter-spacing: -0.02em; }
     .local-heading p, .local-help, .local-note { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
-    .local-metrics { display: grid; grid-template-columns: minmax(200px, 2fr) 1fr 1fr; gap: 12px; margin: 20px 0 16px; }
-    .local-metric { padding: 12px 14px; background: var(--panel-soft); border-radius: var(--radius-sm); min-width: 0; }
-    .local-metric span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
-    .local-metric strong { font-size: 18px; }
-    .local-metric code, .local-path { font-size: 12px; overflow-wrap: anywhere; }
-    .local-toolbar { margin: 0 0 12px; }
+    .local-toolbar { gap: 6px; }
+    .local-toolbar button, .app-row button { min-height: 34px; font-size: 13px; padding: 0 11px; }
+    .local-toolbar button[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent); }
+    .local-metrics { font-size: 13px; color: var(--muted); }
+    .local-metrics strong { color: var(--text); font-variant-numeric: tabular-nums; }
+    .local-path { font-size: 12px; overflow-wrap: anywhere; }
+    .local-extra { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+    .local-extra .local-toolbar { margin: 0 0 8px; }
+    .app-row { border-top: 1px solid var(--border); padding: 10px 0; font-size: 14px; }
+    .app-row > div:first-child { min-width: 150px; flex: 1; overflow-wrap: anywhere; }
+    .app-row small { display: block; color: var(--muted); margin-top: 4px; }
+    .app-list { max-height: 360px; overflow-y: auto; margin-top: 10px; }
+    .app-list:empty, .local-progress:empty { display: none; }
+    .app-list .local-buttons { margin: 0 2px 0 0; }
+    .app-status { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+    .local-icon { display: inline-flex; flex: none; }
+    .icon-launch { min-height: 30px; }
+    .icon-launch .icon { width: 30px; height: 30px; padding: 6px; color: var(--accent-text); background: var(--accent-soft); border-radius: 8px; }
     .local-help { margin-top: 10px; }
     .local-help summary { cursor: pointer; color: var(--accent-text); width: fit-content; }
     .local-help p { margin: 8px 0 0; }
@@ -1318,9 +1330,8 @@
     .local-repo .local-note { margin-bottom: 10px; font-size: 12px; }
     .drawer-section .local-repo { border: 1px solid var(--border); border-radius: var(--radius-sm); }
     @media (max-width: 760px) {
-      .local-panel { padding: 16px; }
-      .local-metrics { grid-template-columns: 1fr 1fr; }
-      .local-metric:first-child { grid-column: 1 / -1; }
+      .local-panel { padding: 12px; }
+      .local-heading .local-toolbar { width: 100%; }
       .local-toolbar button { flex: 1 1 auto; }
     }
 
@@ -1391,41 +1402,44 @@
   <main class="app" id="app">
     <section id="localPanel" class="local-panel" aria-labelledby="localTitle">
       <div class="local-heading">
-        <div>
+        <div class="local-toolbar">
           <h2 id="localTitle">On this computer</h2>
-          <p>Double-click a repository card to install its app locally. Double-click an installed app to update it.</p>
+          <span id="localConnection" class="badge">Checking local manager…</span>
+          <span id="repoMetrics" class="local-metrics hidden" title="Repositories in this GitHub account"><strong id="localInstalled">—</strong> downloaded · <strong id="localReady">—</strong> ready</span>
         </div>
-        <span id="localConnection" class="badge">Checking local manager…</span>
+        <div class="local-toolbar">
+          <button id="libraryToggle" class="primary hidden" type="button" aria-expanded="false" aria-controls="localLibrary"><svg class="icon"><use href="#i-play"/></svg>My apps</button>
+          <button id="localScan" class="hidden" type="button" disabled>Scan local status</button>
+          <button id="localUpdateAll" class="hidden" type="button" disabled>Update installed</button>
+          <button id="localReconnect" class="ghost hidden" type="button">Reconnect</button>
+          <button id="localInfoToggle" class="ghost" type="button" aria-expanded="false" aria-controls="localInfo">How it works</button>
+        </div>
       </div>
-      <div class="local-metrics">
-        <div class="local-metric"><span>Repository folder</span><code id="localRoot">Available when the local manager connects</code></div>
-        <div class="local-metric"><span>Downloaded repositories</span><strong id="localInstalled">—</strong></div>
-        <div class="local-metric"><span>Apps ready to launch</span><strong id="localReady">—</strong></div>
+      <div id="localLibrary" class="local-extra hidden">
+        <div class="local-toolbar">
+          <button type="button" data-app-action="link-app">Link app…</button>
+          <button type="button" data-app-action="link-folder">Link project folder…</button>
+          <button type="button" class="ghost" data-app-action="list">Refresh list</button>
+        </div>
+        <p class="local-note">Open an app without signing in to GitHub. Link a trusted app, shortcut or project folder from this computer. Unlinking keeps its files.</p>
+        <div class="app-list" id="appList"></div>
+        <div class="app-status" id="appStatus" role="status"></div>
       </div>
-      <div class="local-toolbar">
-        <button id="localScan" type="button" disabled><svg class="icon"><use href="#i-search"/></svg>Scan local status</button>
-        <button id="localUpdateAll" class="primary" type="button" disabled><svg class="icon"><use href="#i-refresh"/></svg>Update installed</button>
-        <button id="localReconnect" class="ghost hidden" type="button">Reconnect</button>
+      <div id="localInfo" class="local-extra hidden">
+        <span class="local-note">Repository folder</span>
+        <code class="local-path" id="localRoot">Available when the local manager connects</code>
+        <p id="localHint" class="local-note">Connect GitHub below to load your repositories.</p>
+        <div class="local-help">
+          <p><strong>Launch app</strong> opens the linked app or runs the current project without a Git update or package installation. To choose an existing app or project folder, open <strong>Details</strong>. Double-click a card to launch a runnable project or install a new one.</p>
+          <p><strong>Install locally</strong> downloads the source and sets up the app. Install and Update app run project scripts. Choose only projects you trust.</p>
+          <p><strong>Update installed</strong> checks all loaded repositories, including those outside the current filter. It refreshes dependencies only for apps installed through the dashboard. Other eligible checkouts get source updates only. The dashboard skips edited files, local commits and conflicting histories.</p>
+          <p>Your browser token reads GitHub data. Git uses its own credentials. To configure private clones, run <code>gh auth login</code> and <code>gh auth setup-git</code>.</p>
+        </div>
       </div>
-      <p id="localHint" class="local-note">Connect GitHub below to load your repositories.</p>
       <div id="localLauncher" class="local-launcher hidden">
-        Double-click <strong>install-macos.command</strong> in the downloaded dashboard folder once. Then open
-        <strong>Repo Dashboard</strong> from your Applications folder whenever you want to install or update repository apps.
-        You can also double-click <strong>launch-dashboard.command</strong> in the project folder.
-        Opening <code>index.html</code> directly only shows the GitHub overview; local actions need the launcher.
+        Start <strong>launch-dashboard.bat</strong> on Windows or <strong>launch-dashboard.command</strong> on macOS, then reconnect.
+        On macOS you can also run <strong>install-macos.command</strong> to install the dashboard. Opening <code>index.html</code> directly supports GitHub data only.
       </div>
-      <details class="local-help">
-        <summary>How local app installation works</summary>
-        <p><strong>Install locally</strong> downloads the source, installs dependencies, and creates a double-clickable launcher in <code>~/Applications/Repo Apps</code> (macOS) or <code>%APPDATA%\Repo Dashboard Apps</code> (Windows).
-          Automatic setup supports Node projects with a <code>dev</code> or <code>start</code> script, Godot games with a configured main scene, and plain HTML sites. Other projects are downloaded with a message explaining that manual setup is needed.</p>
-        <p>Installing or updating runs the project's package scripts on your Mac. Choose repositories you trust.
-          Use <strong>Launch app</strong> to run an installed app. For details and source-only actions, choose <strong>Details</strong>.</p>
-        <p><strong>Scan local status</strong> checks files on your Mac using the last fetched Git information.
-          <strong>Update installed</strong> contacts GitHub and updates clean, eligible checkouts one at a time across your full loaded repo list, refreshing dependencies and launchers for supported apps.
-          Local edits, local commits, and conflicting histories are left for you to resolve in Terminal. Each result appears below.</p>
-        <p>Your browser token reads GitHub data. Private clones and updates use your Mac's existing Git credentials;
-          if needed, sign in with <code>gh auth login</code> and run <code>gh auth setup-git</code> in Terminal.</p>
-      </details>
       <p id="localProgress" class="local-progress" role="status" aria-live="polite"></p>
       <ol id="localResults" class="local-results" role="log" aria-label="Local repository operation results" aria-live="polite" aria-relevant="additions"></ol>
     </section>
@@ -1493,22 +1507,6 @@
 
         <section class="summary" id="summary" aria-label="Repository summary"></section>
 
-        <section class="insights" id="insights" aria-label="Insights">
-          <div class="panel">
-            <h3>Languages <span id="languageMeta"></span></h3>
-            <div id="languageBar" class="stack-bar"></div>
-            <div id="languageLegend" class="legend"></div>
-          </div>
-          <div class="panel">
-            <h3>Push recency <span>by last push</span></h3>
-            <div id="activityBars" class="bars"></div>
-          </div>
-          <div class="panel">
-            <h3>Most starred <span>in this view</span></h3>
-            <div id="topStarred" class="ranked"></div>
-          </div>
-        </section>
-
         <div class="toolbar">
           <div id="quickChips" class="chips" role="group" aria-label="Quick filters"></div>
           <div class="toolbar-right">
@@ -1547,11 +1545,27 @@
           <div id="attentionEmpty" class="empty hidden">Nothing needs attention in the current view. Nice.</div>
         </section>
 
+        <section class="insights" id="insights" aria-label="Insights">
+          <div class="panel">
+            <h3>Languages <span id="languageMeta"></span></h3>
+            <div id="languageBar" class="stack-bar"></div>
+            <div id="languageLegend" class="legend"></div>
+          </div>
+          <div class="panel">
+            <h3>Push recency <span>by last push</span></h3>
+            <div id="activityBars" class="bars"></div>
+          </div>
+          <div class="panel">
+            <h3>Most starred <span>in this view</span></h3>
+            <div id="topStarred" class="ranked"></div>
+          </div>
+        </section>
+
         <section>
           <div class="section-head">
             <div>
               <h2><span id="allTitle">All repos</span> <span id="allCountBadge" class="count">0</span></h2>
-              <p id="allSubtitle">Double-click a card to install or update its app. Choose Details to inspect a repository.</p>
+              <p id="allSubtitle">Double-click to launch or install. Use Details to link an existing app.</p>
             </div>
           </div>
           <div id="allGrid" class="grid"></div>
@@ -1600,9 +1614,8 @@
 
   <script>
     const STORAGE_TOKEN = 'repoDashboard.githubToken';
-    const STORAGE_CACHE = 'repoDashboard.cache.v2';
+    const STORAGE_CACHE = 'repoDashboard.cache.v3';
     const STORAGE_SETTINGS = 'repoDashboard.settings';
-    const LEGACY_CACHE = 'repoDashboard.cache';
     const STALE_DAYS = 45;
     const ACTIVE_DAYS = 7;
     const COMMIT_WINDOW_DAYS = 30;
@@ -1611,7 +1624,7 @@
     const QUICK_FILTERS = [
       { key: 'all', label: 'All', test: () => true },
       { key: 'pinned', label: 'Pinned', test: (repo) => isPinned(repo.pinId) },
-      { key: 'installed', label: 'On this computer', test: (repo) => Boolean(state.local.repos.get(repo.fullName)?.installed) },
+      { key: 'installed', label: 'On this computer', test: (repo) => { const local = state.local.repos.get(repo.fullName); return Boolean(local?.installed || local?.linkedApp); } },
       { key: 'attention', label: 'Needs attention', tone: 'warn', test: (repo) => repo.attention.score > 0 },
       { key: 'failing', label: 'Failing CI', tone: 'danger', test: (repo) => repo.workflow.status === 'failure' },
       { key: 'review', label: 'Review needed', tone: 'warn', test: (repo) => repo.reviewNeeded > 0 },
@@ -1636,6 +1649,8 @@
 
     const state = {
       token: '',
+      session: null,
+      storage: null,
       viewer: null,
       pins: new Set(),
       repos: [],
@@ -1669,22 +1684,36 @@
       'attentionGrid', 'attentionEmpty', 'allTitle', 'allCountBadge', 'allSubtitle', 'allGrid', 'allEmpty', 'rateNote',
       'drawerBackdrop', 'drawer', 'drawerHead', 'drawerBody', 'chatToggle', 'chatShell', 'chatMode', 'chatClose',
       'chatBody', 'chatSuggestions', 'chatForm', 'chatInput', 'chatSend', 'toast', 'app',
-      'localPanel', 'localConnection', 'localRoot', 'localInstalled', 'localReady', 'localScan', 'localUpdateAll',
+      'localInfoToggle', 'localInfo', 'libraryToggle', 'localLibrary', 'appList', 'appStatus',
+      'localPanel', 'localConnection', 'localRoot', 'repoMetrics', 'localInstalled', 'localReady', 'localScan', 'localUpdateAll',
       'localReconnect', 'localHint', 'localLauncher', 'localProgress', 'localResults'
     ].forEach((id) => { els[id] = document.getElementById(id); });
 
     let autoRefreshTimer = null;
     let tickerTimer = null;
     let toastTimer = null;
+    const chatIntro = els.chatBody.innerHTML;
     const mediaDark = window.matchMedia('(prefers-color-scheme: dark)');
+
+    const reviewFields = `
+      pageInfo { hasNextPage endCursor }
+      nodes { number title url isDraft updatedAt reviewDecision author { login } }
+    `;
 
     init();
 
     function init() {
       loadSettings();
       applyTheme();
-      state.token = localStorage.getItem(STORAGE_TOKEN) || sessionStorage.getItem(STORAGE_TOKEN) || '';
-      localStorage.removeItem(LEGACY_CACHE);
+      // Older versions persisted the same cache for every account and tab.
+      localStorage.removeItem('repoDashboard.cache');
+      localStorage.removeItem('repoDashboard.cache.v2');
+      const storage = sessionStorage.getItem(STORAGE_TOKEN) ? sessionStorage : localStorage;
+      const token = storage.getItem(STORAGE_TOKEN);
+      if (token) startSession(token, storage);
+      window.addEventListener('storage', (event) => {
+        if (event.key === STORAGE_TOKEN || event.key === null) checkRememberedSession();
+      });
       bindEvents();
       syncControls();
       checkServer();
@@ -1699,25 +1728,55 @@
       refreshData();
     }
 
+    function startSession(token, storage) {
+      state.session = new AbortController();
+      state.token = token;
+      state.storage = storage;
+    }
+
+    function checkRememberedSession() {
+      if (state.storage !== localStorage || localStorage.getItem(STORAGE_TOKEN) === state.token) return;
+      // Another tab signed out. Finish any user-initiated local changes first.
+      if (state.local.bulk || state.local.pending.size) {
+        setTimeout(checkRememberedSession, 500);
+        return;
+      }
+      forgetToken();
+    }
+
     function bindEvents() {
       els.tokenForm.addEventListener('submit', (event) => {
         event.preventDefault();
+        if (state.session) return;
         const token = els.tokenInput.value.trim();
         if (!token) {
           showMessage('Paste a GitHub token before connecting.', 'warn');
           return;
         }
         const storage = els.rememberToken.checked ? localStorage : sessionStorage;
-        localStorage.removeItem(STORAGE_TOKEN);
-        sessionStorage.removeItem(STORAGE_TOKEN);
+        storage.removeItem(STORAGE_CACHE);
         storage.setItem(STORAGE_TOKEN, token);
-        state.token = token;
+        startSession(token, storage);
         els.tokenInput.value = '';
         showDashboard();
-        refreshData();
+        return refreshData();
       });
 
       els.refreshButton.addEventListener('click', () => refreshData());
+      els.localInfoToggle.addEventListener('click', () => {
+        const hidden = els.localInfo.classList.toggle('hidden');
+        els.localInfoToggle.setAttribute('aria-expanded', String(!hidden));
+      });
+      els.libraryToggle.addEventListener('click', () => {
+        if (!els.localLibrary.classList.contains('hidden')) return closeLocalLibrary();
+        els.localLibrary.classList.remove('hidden');
+        els.libraryToggle.setAttribute('aria-expanded', 'true');
+        libraryAction('list');
+      });
+      els.localLibrary.addEventListener('click', event => {
+        const button = event.target.closest('button[data-app-action]');
+        if (button && !button.disabled) libraryAction(button.dataset.appAction, button.dataset);
+      });
       els.localScan.addEventListener('click', () => scanLocalRepos());
       els.localUpdateAll.addEventListener('click', updateInstalledRepos);
       els.localReconnect.addEventListener('click', () => checkServer());
@@ -1822,7 +1881,7 @@
       }
       const openButton = event.target.closest('[data-open]');
       if (openButton) openDrawer(openButton.dataset.open);
-      // Background clicks leave the card in place so the second click can install.
+      // Keep the card in place so a second click can launch or install.
     }
 
     function handleCardDoubleClick(event) {
@@ -1949,7 +2008,7 @@
       els.chatShell.classList.add('hidden');
       els.chatToggle.classList.add('hidden');
       setStatus('Disconnected', 'warn');
-      setTimeout(() => els.tokenInput.focus(), 50);
+      setTimeout(() => { if (!state.session) els.tokenInput.focus(); }, 50);
     }
 
     function showDashboard() {
@@ -1962,21 +2021,28 @@
       if (!state.repos.length) renderSkeleton();
     }
 
+    function setRefreshing(active) {
+      state.loading = active;
+      els.refreshButton.disabled = active;
+      els.refreshButton.querySelector('span').textContent = active ? 'Refreshing…' : 'Refresh';
+      els.refreshButton.querySelector('.icon').style.animation = active ? 'spin 1s linear infinite' : '';
+    }
+
     async function refreshData() {
-      if (!state.token || state.loading) return;
-      state.loading = true;
+      if (!state.session || state.loading) return;
+      const { signal } = state.session;
+      setRefreshing(true);
       state.warnings = [];
-      els.refreshButton.disabled = true;
-      els.refreshButton.querySelector('span').textContent = 'Refreshing…';
-      els.refreshButton.querySelector('.icon').style.animation = 'spin 1s linear infinite';
       hideMessage();
       setStatus('Refreshing', 'warn', true);
       setProgress(0.02, 'Contacting GitHub…');
 
       try {
-        const repos = await fetchRepositories();
-        const withRuns = await enrichWithWorkflowStatus(repos);
-        state.repos = withRuns.filter((repo) => !repo.isArchived).map(decorateRepo);
+        const repos = await fetchRepositories(signal);
+        signal.throwIfAborted();
+        const withRuns = await enrichWithWorkflowStatus(repos, signal);
+        signal.throwIfAborted();
+        state.repos = withRuns.map(decorateRepo);
         state.updatedAt = new Date().toISOString();
         state.fromCache = false;
         rebuildFacets();
@@ -1990,6 +2056,7 @@
           showMessage(`Some fields were unavailable for this token: ${unique}`, 'warn');
         }
       } catch (error) {
+        if (signal.aborted) return;
         console.error(error);
         setStatus('Refresh failed', 'danger');
         showMessage(getFriendlyError(error), 'error');
@@ -1999,20 +2066,19 @@
           els.allEmpty.classList.remove('hidden');
         }
       } finally {
-        state.loading = false;
-        els.refreshButton.disabled = false;
-        els.refreshButton.querySelector('span').textContent = 'Refresh';
-        els.refreshButton.querySelector('.icon').style.animation = '';
-        setProgress(1, '');
-        setTimeout(() => setProgress(0, ''), 400);
+        if (!signal.aborted) {
+          setRefreshing(false);
+          setProgress(1, '');
+          setTimeout(() => { if (!signal.aborted && !state.loading) setProgress(0, ''); }, 400);
+        }
       }
     }
 
-    async function fetchRepositories() {
+    async function fetchRepositories(signal) {
       const repos = [];
       const since = new Date(Date.now() - COMMIT_WINDOW_DAYS * DAY).toISOString();
       let cursor = null;
-      let page = 0;
+      let loaded = 0;
 
       const query = `
         query RepoDashboard($cursor: String, $since: GitTimestamp!) {
@@ -2076,7 +2142,7 @@
                 }
                 pullRequests(states: OPEN) { totalCount }
                 recentPullRequests: pullRequests(first: 5, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
-                  nodes { number title url isDraft updatedAt reviewDecision author { login } }
+                  ${reviewFields}
                 }
               }
             }
@@ -2085,27 +2151,83 @@
       `;
 
       do {
-        page += 1;
-        const data = await githubGraphql(query, { cursor, since });
+        const data = await githubGraphql(query, { cursor, since }, signal);
+        signal.throwIfAborted();
         const connection = data.viewer.repositories;
         if (state.viewer !== data.viewer.login) {
           state.viewer = data.viewer.login;
           loadPins();
         }
-        if (data.rateLimit) state.rate.graphql = data.rateLimit;
-        repos.push(...connection.nodes.filter(Boolean).map(normalizeRepo));
-        const total = connection.totalCount || repos.length;
-        setProgress(Math.min(0.45, 0.05 + 0.4 * (repos.length / Math.max(total, 1))), `Loaded ${repos.length} of ${total} repositories…`);
+        for (const repo of connection.nodes) {
+          if (!repo || repo.isArchived) continue;
+          if (repo.recentPullRequests?.pageInfo?.hasNextPage) {
+            await fetchRemainingReviews(repo, signal);
+            signal.throwIfAborted();
+          }
+          repos.push(normalizeRepo(repo));
+        }
+        loaded += connection.nodes.length;
+        const total = connection.totalCount || loaded;
+        setProgress(Math.min(0.45, 0.05 + 0.4 * (loaded / Math.max(total, 1))), `Loaded ${loaded} of ${total} repositories…`);
         cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
       } while (cursor);
 
       return repos;
     }
 
+    // Fetch additional pages only for repositories with more open PRs
+    // than fit in the Details preview.
+    async function fetchRemainingReviews(repo, signal) {
+      const query = `
+        query RepoReviews($owner: String!, $name: String!, $cursor: String!) {
+          rateLimit { limit remaining resetAt cost }
+          repository(owner: $owner, name: $name) {
+            pullRequests(first: 100, after: $cursor, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
+              ${reviewFields}
+            }
+          }
+        }
+      `;
+      const [owner, name] = repo.nameWithOwner.split('/');
+      const first = repo.recentPullRequests;
+      const seen = new Set();
+      while (first.pageInfo?.hasNextPage) {
+        const cursor = first.pageInfo.endCursor;
+        if (!cursor || seen.has(cursor)) break;
+        seen.add(cursor);
+        try {
+          const data = await githubGraphql(query, { owner, name, cursor }, signal);
+          signal.throwIfAborted();
+          const page = data.repository?.pullRequests;
+          if (!page?.nodes?.length || !page.pageInfo) break;
+          first.nodes.push(...page.nodes);
+          first.pageInfo = page.pageInfo;
+        } catch {
+          signal.throwIfAborted();
+          // Leave hasNextPage true so the UI marks this count as partial.
+          break;
+        }
+      }
+    }
+
     function normalizeRepo(repo) {
       const [owner, name] = repo.nameWithOwner.split('/');
       const commit = repo.defaultBranchRef?.target || null;
-      const languages = (repo.languages?.edges || []).map((edge) => ({
+      const connection = repo.recentPullRequests;
+      // PRs can change position while paging. Count each number only once.
+      const byNumber = new Map();
+      for (const pr of connection?.nodes || []) {
+        if (!pr) continue;
+        byNumber.set(pr.number, {
+          number: pr.number, title: pr.title, url: pr.url, updatedAt: pr.updatedAt,
+          isDraft: Boolean(pr.isDraft), reviewDecision: pr.reviewDecision || null,
+          author: pr.author?.login || ''
+        });
+      }
+      const prs = [...byNumber.values()];
+      const waiting = prs.filter((pr) => !pr.isDraft && pr.reviewDecision !== 'APPROVED');
+      const openPrs = repo.pullRequests?.totalCount ?? prs.length;
+      const languages = (repo.languages?.edges || []).filter((edge) => edge?.node).map((edge) => ({
         name: edge.node.name,
         color: edge.node.color || '#98a2b3',
         size: edge.size
@@ -2140,7 +2262,7 @@
         languageColor: repo.primaryLanguage?.color || '#98a2b3',
         languages,
         languageTotal: repo.languages?.totalSize || 0,
-        topics: (repo.repositoryTopics?.nodes || []).map((node) => node.topic?.name).filter(Boolean),
+        topics: (repo.repositoryTopics?.nodes || []).map((node) => node?.topic?.name).filter(Boolean),
         defaultBranch: repo.defaultBranchRef?.name || 'default',
         lastCommit: commit ? {
           sha: commit.oid,
@@ -2158,28 +2280,25 @@
           prerelease: Boolean(repo.latestRelease.isPrerelease)
         } : null,
         openIssues: repo.issues?.totalCount || 0,
-        issues: (repo.recentIssues?.nodes || []).map((issue) => ({
+        issues: (repo.recentIssues?.nodes || []).filter(Boolean).map((issue) => ({
           number: issue.number,
           title: issue.title,
           url: issue.url,
           updatedAt: issue.updatedAt,
           author: issue.author?.login || ''
         })),
-        openPrs: repo.pullRequests?.totalCount || 0,
-        prs: (repo.recentPullRequests?.nodes || []).map((pr) => ({
-          number: pr.number,
-          title: pr.title,
-          url: pr.url,
-          isDraft: Boolean(pr.isDraft),
-          updatedAt: pr.updatedAt,
-          reviewDecision: pr.reviewDecision || null,
-          author: pr.author?.login || ''
-        })),
+        openPrs,
+        // Only cache and transmit the five examples each view actually shows.
+        prs: prs.slice(0, 5),
+        reviewPrs: waiting.slice(0, 5),
+        reviewNeeded: waiting.length,
+        changesRequested: prs.filter((pr) => pr.reviewDecision === 'CHANGES_REQUESTED').length,
+        reviewIncomplete: Boolean(connection?.pageInfo?.hasNextPage || prs.length !== openPrs || repo.pullRequests === null || repo.reviewError),
         workflow: { status: 'unknown', conclusion: null, text: 'Actions unknown', history: [] }
       };
     }
 
-    async function enrichWithWorkflowStatus(repos) {
+    async function enrichWithWorkflowStatus(repos, signal) {
       const limit = 8;
       const results = [];
       let done = 0;
@@ -2193,7 +2312,8 @@
             const runs = [];
             let total = 0;
             for (let page = 1; page <= 10; page++) {
-              const data = await githubRest(`${path}&page=${page}`);
+              const data = await githubRest(`${path}&page=${page}`, signal);
+              signal.throwIfAborted();
               const batchRuns = data.workflow_runs || [];
               runs.push(...batchRuns);
               total = data.total_count ?? runs.length;
@@ -2201,12 +2321,14 @@
             }
             return { ...repo, workflow: normalizeRuns(runs, runs.length >= total) };
           } catch (error) {
+            signal.throwIfAborted();
             const text = error.status === 404 ? 'Actions disabled' : 'Actions unavailable';
             return { ...repo, workflow: { status: 'none', conclusion: null, text, history: [] } };
           } finally {
             done += 1;
           }
         }));
+        signal.throwIfAborted();
         results.push(...enriched);
         setProgress(0.45 + 0.55 * (done / Math.max(repos.length, 1)), `Checking Actions status ${done} of ${repos.length}…`);
       }
@@ -2265,8 +2387,7 @@
       if (days > STALE_DAYS) activity = 'stale';
       else if (days > ACTIVE_DAYS) activity = 'recent';
 
-      const reviewNeeded = (repo.prs || []).filter((pr) => !pr.isDraft && pr.reviewDecision !== 'APPROVED').length;
-      const changesRequested = (repo.prs || []).filter((pr) => pr.reviewDecision === 'CHANGES_REQUESTED').length;
+      const { reviewNeeded, changesRequested } = repo;
 
       const reasons = [];
       let score = 0;
@@ -2305,8 +2426,10 @@
       };
     }
 
-    async function githubGraphql(query, variables) {
+    async function githubGraphql(query, variables, signal) {
+      signal.throwIfAborted();
       const response = await fetch('https://api.github.com/graphql', {
+        signal,
         method: 'POST',
         headers: {
           Authorization: `Bearer ${state.token}`,
@@ -2316,22 +2439,32 @@
         body: JSON.stringify({ query, variables })
       });
       const body = await response.json().catch(() => ({}));
+      signal.throwIfAborted();
       if (!response.ok) throw makeGithubError(response, body);
+      if (body.data?.rateLimit) state.rate.graphql = body.data.rateLimit;
       if (body.errors?.length) {
         if (!body.data?.viewer?.repositories) throw makeGithubError(response, body);
+        for (const { path } of body.errors) {
+          if (!path?.includes('recentPullRequests')) continue;
+          const repo = body.data.viewer.repositories.nodes?.[path[3]];
+          if (repo) repo.reviewError = true;
+        }
         state.warnings.push(...body.errors.map((error) => error.message));
       }
       return body.data;
     }
 
-    async function githubRest(path) {
+    async function githubRest(path, signal) {
+      signal.throwIfAborted();
       const response = await fetch(`https://api.github.com${path}`, {
+        signal,
         headers: {
           Authorization: `Bearer ${state.token}`,
           Accept: 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28'
         }
       });
+      signal.throwIfAborted();
       const remaining = response.headers.get('x-ratelimit-remaining');
       if (remaining !== null) {
         state.rate.rest = {
@@ -2406,7 +2539,7 @@
       els.allTitle.textContent = state.quick === 'all' ? 'All repos' : quick.label;
       els.allCountBadge.textContent = repos.length;
       els.allSubtitle.textContent = state.quick === 'all'
-        ? `Sorted by ${sortLabel()}. Double-click to install or update an app; choose Details to inspect.`
+        ? `Sorted by ${sortLabel()}. Double-click to launch or install. Use Details to link an existing app.`
         : `Repositories matching "${quick.label}", sorted by ${sortLabel()}.`;
       renderGrid(els.allGrid, repos, false);
       els.allEmpty.classList.toggle('hidden', repos.length > 0);
@@ -2446,6 +2579,7 @@
         attention: repos.filter((repo) => repo.attention.score > 0).length,
         failing: repos.filter((repo) => repo.workflow.status === 'failure').length,
         review: repos.reduce((sum, repo) => sum + repo.reviewNeeded, 0),
+        reviewIncomplete: repos.some((repo) => repo.reviewIncomplete),
         prs: repos.reduce((sum, repo) => sum + repo.openPrs, 0),
         issues: repos.reduce((sum, repo) => sum + repo.openIssues, 0),
         commits: repos.reduce((sum, repo) => sum + repo.commits30d, 0),
@@ -2459,7 +2593,7 @@
         { key: 'all', icon: 'repo', label: 'Repositories', value: totals.repos, note: `${totals.private} private` },
         { key: 'attention', icon: 'alert', label: 'Need attention', value: totals.attention, tone: totals.attention ? 'warn' : 'ok', note: totals.attention ? 'sorted by urgency' : 'all clear' },
         { key: 'failing', icon: 'x', label: 'Failing CI', value: totals.failing, tone: totals.failing ? 'danger' : 'ok', note: `${repos.filter((repo) => repo.workflow.status === 'success').length} passing` },
-        { key: 'review', icon: 'eye', label: 'PRs awaiting review', value: totals.review, tone: totals.review ? 'warn' : '', note: `${totals.prs} open PRs total` },
+        { key: 'review', icon: 'eye', label: 'PRs awaiting review', value: totals.review, tone: totals.review || totals.reviewIncomplete ? 'warn' : '', note: totals.reviewIncomplete ? 'Partial review data' : `${totals.prs} open PRs total` },
         { key: 'issues', icon: 'issue', label: 'Open issues', value: totals.issues, note: `across ${repos.filter((repo) => repo.openIssues > 0).length} repos` },
         { key: 'active', icon: 'commit', label: 'Commits (30d)', value: totals.commits, note: `${totals.active} repos pushed this week` },
         { key: 'stale', icon: 'clock', label: 'Stale repos', value: totals.stale, tone: totals.stale ? 'warn' : '', note: `no push in ${STALE_DAYS}+ days` },
@@ -2547,33 +2681,41 @@
     // launches the installed app. Falls back to the owner avatar otherwise.
     function cardIcon(repo) {
       const local = state.local.repos.get(repo.fullName);
-      if (!local?.icon) {
-        return repo.avatar ? `<img class="avatar" src="${escapeAttr(avatarUrl(repo.avatar, 64))}" alt="" loading="lazy">` : '<span class="avatar"></span>';
-      }
-      const url = state.local.iconUrls.get(repo.fullName);
-      const fallback = repo.avatar ? ` src="${escapeAttr(avatarUrl(repo.avatar, 64))}"` : '';
-      const img = `<img class="avatar" data-project-icon="${escapeAttr(repo.fullName)}"${url ? ` src="${escapeAttr(url)}"` : fallback} alt="" loading="lazy">`;
-      if (!canLaunchLocal(local)) return img;
-      return `<button type="button" class="icon-launch" data-local-action="launch" data-local-repo="${escapeAttr(repo.fullName)}" title="Launch ${escapeAttr(repo.name)}" aria-label="Launch ${escapeAttr(repo.name)}">${img}</button>`;
+      const url = local?.icon && state.local.iconUrls.get(repo.fullName);
+      const source = url || (repo.avatar ? avatarUrl(repo.avatar, 64) : '');
+      const image = local?.icon || source
+        ? `<img class="avatar"${local?.icon && !url ? ` data-project-icon="${escapeAttr(repo.fullName)}"` : ''}${source ? ` src="${escapeAttr(source)}"` : ''} alt="" loading="lazy">`
+        : canLaunchLocal(local) ? icon('play') : '<span class="avatar"></span>';
+      const action = localPrimaryAction(local);
+      const contents = canLaunchLocal(local)
+        ? `<button type="button" class="icon-launch" data-local-action="${action}" data-local-repo="${escapeAttr(repo.fullName)}" title="Launch ${escapeAttr(repo.name)}" aria-label="Launch ${escapeAttr(repo.name)}">${image}</button>`
+        : image;
+      return `<span class="local-icon" data-icon-for="${escapeAttr(repo.fullName)}">${contents}</span>`;
     }
 
     // Fill in project icons after render. Fetches are cached per session; a
     // failed fetch keeps the owner-avatar fallback already in place.
     async function hydrateProjectIcons(container) {
       if (!localManagerReady()) return;
+      const signal = state.session?.signal;
       const imgs = container.querySelectorAll?.('img[data-project-icon]') ?? [];
       for (const img of imgs) {
+        if (signal?.aborted) return;
+        if (!img.isConnected) continue;
         const fullName = img.dataset.projectIcon;
         img.removeAttribute('data-project-icon');
         if (state.local.iconUrls.has(fullName)) { img.src = state.local.iconUrls.get(fullName); continue; }
         try {
           const response = await fetch('/api/local/icon', {
+            signal,
             method: 'POST', credentials: 'same-origin', cache: 'no-store',
             headers: { 'Content-Type': 'application/json', 'X-Repo-Dashboard-Token': state.server.csrfToken },
             body: JSON.stringify({ fullName })
           });
           if (!response.ok) continue;
-          const url = URL.createObjectURL(await response.blob());
+          const blob = await response.blob();
+          if (signal?.aborted) return;
+          const url = state.local.iconUrls.get(fullName) || URL.createObjectURL(blob);
           state.local.iconUrls.set(fullName, url);
           img.src = url;
         } catch { /* The fallback avatar stays; the card remains usable. */ }
@@ -2608,7 +2750,7 @@
             <div class="badge-row">
               <span class="badge" title="Primary language"><span class="lang-dot" style="background:${escapeAttr(repo.languageColor)}"></span>${escapeHtml(repo.language)}</span>
               <span class="badge ${workflowClass}" title="${escapeAttr(workflowTitle(repo.workflow))}">${icon(workflowIcon(repo.workflow.status))}${escapeHtml(shortWorkflowText(repo.workflow))}${renderRunHistory(repo.workflow.history)}</span>
-              <span class="badge ${repo.openPrs > 0 ? (repo.reviewNeeded > 0 ? 'warn' : 'info') : ''}" title="${repo.reviewNeeded} awaiting review">${icon('pr')}${repo.openPrs} PR${repo.openPrs === 1 ? '' : 's'}${repo.reviewNeeded ? ` · ${repo.reviewNeeded} review` : ''}</span>
+              <span class="badge ${repo.reviewIncomplete || repo.reviewNeeded ? 'warn' : repo.openPrs ? 'info' : ''}" title="${repo.reviewIncomplete ? 'Partial review data' : `${repo.reviewNeeded} awaiting review`}">${icon('pr')}${repo.openPrs} PR${repo.openPrs === 1 ? '' : 's'}${repo.reviewNeeded ? ` · ${repo.reviewNeeded} review` : ''}${repo.reviewIncomplete ? ' · partial' : ''}</span>
               <span class="badge ${repo.openIssues > 0 ? 'info' : ''}">${icon('issue')}${repo.openIssues} issue${repo.openIssues === 1 ? '' : 's'}</span>
               ${activityBadge}
             </div>
@@ -2643,7 +2785,7 @@
     function renderRunHistory(history) {
       if (!history?.length) return '';
       const dots = [...history].reverse().map((tone) => `<i class="${tone}"></i>`).join('');
-      return `<span class="run-history" title="Last ${history.length} runs, oldest to newest">${dots}</span>`;
+      return `<span class="run-history" title="Last ${history.length} runs on the current default-branch commit, oldest to newest">${dots}</span>`;
     }
 
     function shortWorkflowText(workflow) {
@@ -2673,6 +2815,7 @@
       renderDrawer(id);
       els.drawerBackdrop.classList.remove('hidden');
       requestAnimationFrame(() => {
+        if (state.drawerRepo !== id) return;
         els.drawerBackdrop.classList.add('open');
         els.drawer.classList.add('open');
       });
@@ -2712,6 +2855,7 @@
         <button type="button" class="ghost icon-button close" data-close-drawer aria-label="Close details">${icon('x')}</button>
       `;
 
+      hydrateProjectIcons(els.drawerHead);
       const sections = [];
       sections.push(`<div class="drawer-section"><h4>On this computer</h4><div data-local-view="${escapeAttr(repo.fullName)}" data-local-detail="true">${renderLocalRepo(repo.fullName, true)}</div></div>`);
 
@@ -2880,13 +3024,87 @@
       return Boolean(repo && (repo.state === 'not-installed' || repo.installed && repo.state !== 'blocked' && repo.project?.supported));
     }
 
-    function localPrimaryAction(repo) {
-      if (repo?.project?.ready) return canUpdateLocal(repo) ? 'update-app' : 'launch';
-      return canInstallLocal(repo) ? 'install' : null;
+    function managedApp(repo) {
+      // Older servers only marked a project ready after an explicit install.
+      return Boolean(repo?.project?.supported && (repo.project.managed ?? repo.project.ready));
+    }
+
+    function batchAction(repo) {
+      return state.server.projectInstall && managedApp(repo) ? 'update-app' : 'update';
+    }
+
+    function canLaunchCheckout(local) {
+      return Boolean(local?.installed && (local.verified || local.state !== 'blocked')
+        && (local.project?.canLaunch ?? local.project?.ready));
     }
 
     function canLaunchLocal(local) {
-      return ['darwin', 'win32'].includes(state.server.platform) && local?.installed && local.state !== 'blocked' && local.project?.ready;
+      return ['darwin', 'win32'].includes(state.server.platform)
+        && Boolean(local?.linkedApp || canLaunchCheckout(local));
+    }
+
+    function localPrimaryAction(repo) {
+      if (repo?.linkedApp) return 'launch-linked';
+      if (canLaunchCheckout(repo)) return 'launch';
+      return canInstallLocal(repo) ? 'install' : null;
+    }
+
+    function closeLocalLibrary() {
+      els.localLibrary.classList.add('hidden');
+      els.libraryToggle.setAttribute('aria-expanded', 'false');
+      els.appList.replaceChildren();
+      els.appStatus.textContent = '';
+    }
+
+    function renderAppList(apps) {
+      els.appList.innerHTML = apps.map(item => {
+        const checkout = item.kind === 'checkout';
+        const label = checkout ? (item.manual ? 'Local project' : 'Dashboard installation') : [item.fullName, item.target].filter(Boolean).join(' · ');
+        return `<div class="app-row">
+          <div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(label)}</small></div>
+          <div class="local-buttons">
+            <button class="primary" type="button" data-app-action="${checkout ? 'launch' : 'launch-linked'}"
+              data-id="${escapeAttr(item.id || '')}" data-full-name="${escapeAttr(item.fullName || '')}" aria-label="Launch ${escapeAttr(item.name)}">${icon('play')}Launch app</button>
+            ${checkout ? '' : `<button type="button" data-app-action="unlink" data-id="${escapeAttr(item.id)}">Unlink</button>`}
+          </div>
+        </div>`;
+      }).join('') || '<p class="local-note">No apps yet. Link an existing app or install one from a repository card.</p>';
+    }
+
+    function applyLink(result) {
+      if (!result.fullName || !('linkedApp' in result)) return;
+      for (const [name, current] of state.local.repos) {
+        if (name.toLowerCase() !== result.fullName.toLowerCase()) continue;
+        current.linkedApp = result.linkedApp;
+        state.local.launchMessages.delete(name);
+      }
+    }
+
+    async function libraryAction(action, { id, fullName } = {}) {
+      if (!state.server.appLibrary || state.local.libraryBusy) return;
+      state.local.libraryBusy = true;
+      els.appStatus.textContent = action.startsWith('link-') ? 'Choose a trusted app or folder on this computer…'
+        : action.startsWith('launch') ? 'Starting…' : 'Loading…';
+      els.localLibrary.querySelectorAll('button').forEach(button => { button.disabled = true; });
+      try {
+        const result = action === 'launch'
+          ? await localRequest('/api/local/action', { action, fullName })
+          : await localRequest('/api/local/apps', { action, id });
+        applyLink(result);
+        if (els.localLibrary.classList.contains('hidden')) return;
+        if (!action.startsWith('launch') && !result.cancelled) {
+          const { apps } = action === 'list' ? result : await localRequest('/api/local/apps', { action: 'list' });
+          if (!els.localLibrary.classList.contains('hidden')) renderAppList(apps);
+        }
+        if (!els.localLibrary.classList.contains('hidden')) els.appStatus.textContent = result.message || '';
+      } catch (error) {
+        if (!els.localLibrary.classList.contains('hidden')) els.appStatus.textContent = error.message;
+      } finally {
+        state.local.libraryBusy = false;
+        els.localLibrary.querySelectorAll('button').forEach(button => { button.disabled = false; });
+        renderLocalViews();
+        if (action === 'unlink' && state.quick === 'installed') render();
+      }
     }
 
     function gitMissingHint() {
@@ -2901,7 +3119,7 @@
       const known = state.repos.map((repo) => state.local.repos.get(repo.fullName)).filter(Boolean);
       const installed = known.filter((repo) => repo.installed);
       const eligible = installed.filter(canUpdateLocal);
-      const apps = installed.filter((repo) => repo.project?.ready);
+      const apps = known.filter(repo => repo.linkedApp || repo.project?.ready);
       els.localConnection.textContent = !state.server.checked ? 'Checking local manager…'
         : !available ? 'Local manager offline' : !state.local.gitAvailable && state.local.scanned ? 'Git needs setup'
         : state.server.platform === 'darwin' ? 'Connected to this Mac'
@@ -2910,20 +3128,24 @@
       els.localRoot.textContent = state.local.root || 'Available when the local manager connects';
       els.localInstalled.textContent = state.local.scanned ? String(installed.length) : '—';
       els.localReady.textContent = state.local.scanned ? String(apps.length) : '—';
-      els.localScan.disabled = !available || busy;
+      for (const control of [els.repoMetrics, els.localScan, els.localUpdateAll]) {
+        control.classList.toggle('hidden', !state.repos.length);
+      }
+      els.libraryToggle.classList.toggle('hidden', !available || !state.server.appLibrary);
+      els.localScan.disabled = !available || !state.repos.length || busy;
       els.localScan.innerHTML = `${icon('search')}${state.local.scanning ? 'Scanning…' : 'Scan local status'}`;
       els.localUpdateAll.disabled = !available || !state.local.gitAvailable || busy || !eligible.length;
       els.localUpdateAll.innerHTML = `${icon('refresh')}${state.local.bulk ? 'Updating installed…' : 'Update installed'}${eligible.length && !state.local.bulk ? ` (${eligible.length})` : ''}`;
       els.localReconnect.classList.toggle('hidden', available || !state.server.checked);
       els.localReconnect.disabled = busy;
-      els.forgetButton.disabled = busy;
+      els.forgetButton.disabled = state.local.bulk || state.local.pending.size > 0;
       els.localLauncher.classList.toggle('hidden', available || !state.server.checked);
       els.localHint.textContent = !available ? 'Start the local manager to install, update, and launch apps on this computer.'
         : !state.server.projectInstall ? 'Restart or reinstall Repo Dashboard to enable app installation. Source-only actions remain available in Details.'
         : !state.local.gitAvailable && state.local.scanned ? gitMissingHint()
         : !state.repos.length ? 'Connect GitHub below, then double-click a card to install a local app.'
         : !state.local.scanned ? 'Scanning your repository folder…'
-        : `${apps.length} apps ready · ${installed.length} repositories downloaded. Double-click to install or update; local edits are preserved. Install and Update app run the project's package scripts.`;
+        : `${apps.length} apps ready · ${installed.length} repositories downloaded. Double-click to launch or install.`;
       els.localScan.setAttribute('aria-busy', state.local.scanning ? 'true' : 'false');
       els.localUpdateAll.setAttribute('aria-busy', state.local.bulk ? 'true' : 'false');
     }
@@ -2947,11 +3169,14 @@
       const kindBadge = repo?.project ? kindLabels[repo.project.kind] || null : null;
       const action = localPrimaryAction(repo);
       const allowed = Boolean(action);
-      const actionLabel = pending ? 'Working…' : action === 'update-app' ? 'Update app' : action === 'launch' ? 'Launch app' : 'Install locally';
+      const launching = action === 'launch' || action === 'launch-linked';
+      const actionLabel = pending ? 'Working…' : launching ? 'Launch app' : 'Install locally';
       const button = (actionName, text, enabled, primary = false) => `<button type="button" ${primary ? 'class="primary"' : ''} data-local-action="${actionName}" data-local-repo="${escapeAttr(fullName)}" ${enabled ? '' : 'disabled'} aria-label="${escapeAttr(`${text}: ${fullName}`)}">${text}</button>`;
       const canOpen = available && ['darwin', 'win32'].includes(state.server.platform) && repo?.installed && repo.state !== 'blocked' && !busy;
       const openerLabels = state.server.platform === 'win32' ? ['Explorer', 'Command Prompt'] : ['Finder', 'Terminal'];
-      const canLaunch = available && ['darwin', 'win32'].includes(state.server.platform) && repo?.installed && repo.state !== 'blocked' && state.server.projectInstall && repo.project?.ready && !busy;
+      const canLaunch = available && canLaunchLocal(repo) && !busy && (repo?.linkedApp ? state.server.appLibrary : state.server.projectInstall);
+      const canLink = state.server.appLibrary && available && !busy;
+      const linked = repo?.linkedApp;
       const appMessage = repo?.project?.message || (repo?.installed && !repo.project?.ready ? 'Source is downloaded. App setup has not completed.' : '');
       const launchMessage = state.local.launchMessages.get(fullName);
       return `<div class="local-repo">
@@ -2962,19 +3187,25 @@
         </div>
         ${detail && repo?.path ? `<code class="local-path">${escapeHtml(repo.path)}</code>` : ''}
         ${detail && repo?.project?.launcherPath ? `<code class="local-path">${escapeHtml(repo.project.launcherPath)}</code>` : ''}
-        ${appMessage ? `<p class="local-note">${escapeHtml(appMessage)}</p>` : ''}
+        ${linked ? `<p class="local-note">Linked · ${escapeHtml(detail ? linked.target : linked.name)}</p>` : ''}
+        ${appMessage && (detail || !linked && !repo?.project?.ready) ? `<p class="local-note">${escapeHtml(appMessage)}</p>` : ''}
         ${launchMessage ? `<p class="local-note" role="status"><strong>Launch app</strong> · ${escapeHtml(launchMessage)}</p>` : ''}
         ${repo?.message && (detail || !allowed && repo.state !== 'not-installed') ? `<p class="local-note">${escapeHtml(repo.message)}</p>` : ''}
         <div class="local-buttons">
-          ${button(action || 'install', actionLabel, action === 'launch' ? canLaunch : canManageApp && allowed, true)}
-          ${repo?.project?.ready && action !== 'launch' ? button('launch', 'Launch app', canLaunch) : ''}
+          ${button(action || 'install', actionLabel, launching ? canLaunch : canManageApp && allowed, true)}
+          ${linked && canLaunchCheckout(repo) ? button('launch', 'Launch checkout', canManageApp) : ''}
+          ${managedApp(repo) && canUpdateLocal(repo) ? button('update-app', 'Update app', canManageApp) : ''}
+          ${launching && canInstallLocal(repo) && (!repo.project?.ready || detail) ? button('install', repo.project?.ready ? 'Reinstall' : 'Install locally', canManageApp) : ''}
           ${repo?.installed ? `${button('open', openerLabels[0], canOpen)}${button('terminal', openerLabels[1], canOpen)}` : ''}
           ${detail ? button(repo?.installed ? 'update' : 'clone', repo?.installed ? 'Update source only' : 'Download source only', canAct && (repo?.installed ? canUpdateLocal(repo) : repo?.state === 'not-installed')) : ''}
           ${repo?.state === 'dirty' ? button('stash', 'Stash changes', canAct) : ''}
         </div>
         ${repo?.state === 'dirty' ? '<p class="local-note">Stash shelves your local edits and untracked files so the checkout is clean enough to update. Restore them later with <code>git stash pop</code> in Terminal.</p>' : ''}
-        ${repo?.project?.ready && !canUpdateLocal(repo) ? '<p class="local-note">Launch uses your current checkout. Resolve local changes or branch history before updating.</p>' : ''}
-        ${detail ? '<p class="local-note" style="margin:10px 0 0">Install and Update app run package scripts. Supported apps get a launcher in ~/Applications/Repo Apps. Source-only actions do not install dependencies.</p>' : ''}
+        ${detail && state.server.appLibrary ? `<p class="local-note" style="margin-top:12px">Installed elsewhere? Pick a trusted app, launcher or project folder. Launch app will use your selection.</p>
+          <div class="local-buttons">${button('link-app', 'Link app…', canLink)}${button('link-folder', 'Link project folder…', canLink)}
+          ${linked ? button('unlink', 'Unlink', canLink) : ''}</div>` : ''}
+        ${!linked && repo?.project?.ready && !canUpdateLocal(repo) ? '<p class="local-note">Launch uses your current checkout. Resolve local changes or branch history before updating.</p>' : ''}
+        ${detail ? '<p class="local-note" style="margin:10px 0 0">Install and Update app run project setup scripts. Source-only actions keep your existing dependencies.</p>' : ''}
       </div>`;
     }
 
@@ -2983,6 +3214,12 @@
       document.querySelectorAll('[data-local-view]').forEach((view) => {
         view.innerHTML = renderLocalRepo(view.dataset.localView, view.dataset.localDetail === 'true');
       });
+      const byName = new Map(state.repos.map(repo => [repo.fullName, repo]));
+      document.querySelectorAll('[data-icon-for]').forEach(view => {
+        const repo = byName.get(view.dataset.iconFor);
+        if (repo) view.outerHTML = cardIcon(repo);
+      });
+      hydrateProjectIcons(document);
       if (state.repos.length) renderChips(baseFiltered());
     }
 
@@ -3005,20 +3242,22 @@
       return item;
     }
 
-    async function localRequest(endpoint, payload) {
+    async function localRequest(endpoint, payload, signal) {
       if (!localManagerReady()) throw new Error('Start Repo Dashboard from Applications, then reconnect.');
       let response;
       try {
         response = await fetch(endpoint, {
           method: 'POST', credentials: 'same-origin', cache: 'no-store',
           headers: { 'Content-Type': 'application/json', 'X-Repo-Dashboard-Token': state.server.csrfToken },
-          body: JSON.stringify(payload)
+          signal, body: JSON.stringify(payload)
         });
       } catch (error) {
+        if (signal?.aborted) throw error;
         state.server.online = false;
         throw new Error('Connection to the local manager was lost. Reopen Repo Dashboard, reconnect, and scan status before retrying.');
       }
       const body = await response.json().catch(() => ({}));
+      signal?.throwIfAborted();
       if (response.status === 403 && body.code === 'SESSION_EXPIRED') {
         state.server.localRepos = false;
         throw new Error('The local session expired. Reconnect before trying again.');
@@ -3027,12 +3266,13 @@
       return body;
     }
 
-    async function readLocalStatus(fullNames) {
+    async function readLocalStatus(fullNames, signal = state.session?.signal) {
       const found = [];
       // Keep scans bounded even for accounts with hundreds of repositories.
       const batches = fullNames.length ? Array.from({ length: Math.ceil(fullNames.length / 100) }, (_, i) => fullNames.slice(i * 100, (i + 1) * 100)) : [[]];
       for (const repos of batches) {
-        const body = await localRequest('/api/local/status', { repos });
+        const body = await localRequest('/api/local/status', { repos }, signal);
+        signal?.throwIfAborted();
         state.local.root = body.root || '';
         state.local.gitAvailable = Boolean(body.gitAvailable);
         for (const repo of body.repos || []) {
@@ -3046,24 +3286,30 @@
 
     async function scanLocalRepos({ quiet = false } = {}) {
       if (!localManagerReady() || state.local.scanning || state.local.bulk || state.local.pending.size) return;
+      const signal = state.session?.signal;
+      const scannedRepos = state.repos;
       state.local.scanning = true;
       if (!quiet) els.localProgress.textContent = 'Scanning local checkouts…';
       renderLocalViews();
       try {
         const names = state.repos.map((repo) => repo.fullName);
-        await readLocalStatus(names);
+        await readLocalStatus(names, signal);
+        if (signal?.aborted) return;
         if (!quiet) els.localProgress.textContent = `Scan complete. ${names.length} repositories checked on this computer.`;
       } catch (error) {
-        els.localProgress.textContent = error.message;
+        if (!signal?.aborted) els.localProgress.textContent = error.message;
       } finally {
-        state.local.scanning = false;
-        renderLocalViews();
-        if (state.quick === 'installed') render();
+        if (!signal?.aborted) {
+          state.local.scanning = false;
+          renderLocalViews();
+          if (state.quick === 'installed') render();
+          if (state.repos !== scannedRepos) scanLocalRepos({ quiet: true });
+        }
       }
     }
 
     async function runLocalAction(fullName, action, { bulk = false } = {}) {
-      if (!state.repos.some((repo) => repo.fullName === fullName) || !['clone', 'update', 'install', 'update-app', 'launch', 'open', 'terminal', 'stash', 'repair-lockfile'].includes(action)) return false;
+      if (!state.repos.some((repo) => repo.fullName === fullName) || !['clone', 'update', 'install', 'update-app', 'launch', 'open', 'terminal', 'stash', 'repair-lockfile', 'link-app', 'link-folder', 'unlink', 'launch-linked'].includes(action)) return false;
       if (!localManagerReady() || state.local.pending.has(fullName) || state.local.scanning || state.local.bulk && !bulk) return false;
       if (['install', 'update-app', 'launch', 'repair-lockfile'].includes(action) && !state.server.projectInstall) {
         els.localProgress.textContent = 'Restart or reinstall Repo Dashboard to enable app installation.';
@@ -3073,10 +3319,15 @@
       if (action === 'clone' && local?.state !== 'not-installed' || ['update', 'update-app'].includes(action) && !canUpdateLocal(local)) return false;
       if (action === 'stash' && local?.state !== 'dirty') return false;
       if (action === 'install' && !canInstallLocal(local)) return false;
-      if (action === 'launch' && !canLaunchLocal(local)) return false;
+      if (action === 'update-app' && !managedApp(local)) return false;
+      if (action === 'launch' && (!canLaunchLocal(local) || !canLaunchCheckout(local))) return false;
+      const library = ['link-app', 'link-folder', 'unlink', 'launch-linked'].includes(action);
+      if (library && !state.server.appLibrary) return false;
+      if (['unlink', 'launch-linked'].includes(action) && !local?.linkedApp) return false;
+      const launching = action === 'launch' || action === 'launch-linked';
       state.local.pending.add(fullName);
-      if (action === 'launch') state.local.launchMessages.set(fullName, 'Starting…');
-      const actionVerb = { clone: 'Downloading source for', update: 'Updating source for', install: 'Installing app and dependencies for', 'update-app': 'Updating app and dependencies for', launch: 'Launching', stash: 'Stashing local changes for', 'repair-lockfile': 'Repairing the lockfile for' }[action] || 'Opening';
+      if (launching) state.local.launchMessages.set(fullName, 'Starting…');
+      const actionVerb = { 'link-app': 'Choosing an app for', 'link-folder': 'Choosing a project folder for', unlink: 'Unlinking', 'launch-linked': 'Launching', clone: 'Downloading source for', update: 'Updating source for', install: 'Installing app and dependencies for', 'update-app': 'Updating app and dependencies for', launch: 'Launching', stash: 'Stashing local changes for', 'repair-lockfile': 'Repairing the lockfile for' }[action] || 'Opening';
       if (!bulk) els.localProgress.textContent = `${actionVerb} ${fullName}… Keep this window open until the result appears.`;
       renderLocalViews();
       let success = false;
@@ -3104,18 +3355,24 @@
         pollLog(); // First paint as soon as possible; never delays the action itself.
       }
       try {
-        const body = await localRequest('/api/local/action', { fullName, action });
-        if (body.repo) state.local.repos.set(fullName, body.repo);
-        if (action === 'launch') state.local.launchMessages.set(fullName, body.message || 'Launcher opened.');
+        const body = library
+          ? await localRequest('/api/local/apps', { fullName, action, id: local?.linkedApp?.id })
+          : await localRequest('/api/local/action', { fullName, action });
+        if (body.repo) state.local.repos.set(fullName, { ...body.repo, linkedApp: local?.linkedApp });
+        if (library) applyLink(body);
+        if (launching) state.local.launchMessages.set(fullName, body.message || 'Launcher opened.');
         else if (['install', 'update-app'].includes(action)) state.local.launchMessages.delete(fullName);
         localResult(fullName, body.message || 'Done.');
         success = true;
       } catch (error) {
-        if (action === 'launch') state.local.launchMessages.set(fullName, error.message);
+        if (launching || library) state.local.launchMessages.set(fullName, error.message);
         localResult(fullName, error.message, false);
       } finally {
         if (logTimer) { clearInterval(logTimer); logTimer = null; await pollLog(); }
-        if (localManagerReady() && ['clone', 'update', 'install', 'update-app', 'stash'].includes(action)) {
+        if (localManagerReady() && ['clone', 'update', 'install', 'update-app', 'stash', 'repair-lockfile'].includes(action)) {
+          const prior = state.local.iconUrls.get(fullName);
+          if (prior) URL.revokeObjectURL(prior);
+          state.local.iconUrls.delete(fullName);
           try { await readLocalStatus([fullName]); }
           catch (error) { localResult(fullName, `Could not refresh local status: ${error.message}`, false); }
         }
@@ -3123,6 +3380,8 @@
         if (!bulk) els.localProgress.textContent = success ? 'Done. See the result below.' : 'Action could not finish. See the result below.';
         renderLocalViews();
         if (!bulk && state.quick === 'installed') render();
+        if (!bulk && state.server.appLibrary && !els.localLibrary.classList.contains('hidden')
+          && ['link-app', 'link-folder', 'unlink', 'install', 'update-app', 'launch'].includes(action)) libraryAction('list');
       }
       return success;
     }
@@ -3149,7 +3408,7 @@
         }
         for (let i = 0; i < eligible.length; i++) {
           els.localProgress.textContent = `Checking & updating ${i + 1} of ${eligible.length}: ${eligible[i].fullName}. Keep this window open.`;
-          const action = state.server.projectInstall && eligible[i].project?.supported ? 'update-app' : 'update';
+          const action = batchAction(eligible[i]);
           if (await runLocalAction(eligible[i].fullName, action, { bulk: true })) completed++;
           else failed++;
           if (!localManagerReady()) {
@@ -3200,22 +3459,27 @@
       try {
         els.localProgress.textContent = `Stashing local changes in ${fullNames.length === 1 ? '1 checkout' : `${fullNames.length} checkouts`}… Keep this window open.`;
         for (const fullName of fullNames) {
-          if (await runLocalAction(fullName, 'stash', { bulk: true })) stashed.push(fullName);
           if (!localManagerReady()) break;
+          if (await runLocalAction(fullName, 'stash', { bulk: true })) stashed.push(fullName);
+          else failed++;
         }
         if (stashed.length) {
           localResult('', `Stashed ${stashed.length === 1 ? '1 checkout' : `${stashed.length} checkouts`}: ${stashed.join(', ')}. Restore any of them later with git stash pop in Terminal.`);
         }
-        for (const fullName of fullNames) {
+        let skipped = fullNames.length - stashed.length - failed;
+        for (const fullName of stashed) {
           const repo = state.local.repos.get(fullName);
-          if (!canUpdateLocal(repo)) continue;
+          if (!localManagerReady() || !canUpdateLocal(repo)) {
+            skipped++;
+            localResult(fullName, 'Stashed, but still unable to update. Check the local status.', false);
+            continue;
+          }
           els.localProgress.textContent = `Updating ${fullName} after the stash… Keep this window open.`;
-          const action = state.server.projectInstall && repo.project?.supported ? 'update-app' : 'update';
+          const action = batchAction(repo);
           if (await runLocalAction(fullName, action, { bulk: true })) updated++;
           else failed++;
-          if (!localManagerReady()) break;
         }
-        els.localProgress.textContent = `Stash retry finished: ${stashed.length} stashed, ${updated} updated, ${failed} failed.`;
+        els.localProgress.textContent = `Stash retry finished: ${stashed.length} stashed, ${updated} updated, ${failed} failed, ${skipped} skipped.`;
       } catch (error) {
         els.localProgress.textContent = error.message;
         localResult('', error.message, false);
@@ -3234,14 +3498,14 @@
         const body = await response.json();
         if (!response.ok || !body.ok || body.app !== 'repo-dashboard') throw new Error('Local manager unavailable.');
         state.server = { checked: true, online: true, openai: Boolean(body.openai), model: body.model || '',
-          localRepos: Boolean(body.localRepos && body.csrfToken), projectInstall: Boolean(body.projectInstall), csrfToken: body.csrfToken || '', platform: body.platform || '' };
+          localRepos: Boolean(body.localRepos && body.csrfToken), appLibrary: Boolean(body.appLibrary), projectInstall: Boolean(body.projectInstall), csrfToken: body.csrfToken || '', platform: body.platform || '' };
       } catch (error) {
         state.server = { checked: true, online: false, openai: false, model: '', localRepos: false, projectInstall: false, csrfToken: '', platform: '' };
       }
       els.localReconnect.disabled = false;
       renderChatMode();
       renderLocalViews();
-      if (state.server.localRepos) await scanLocalRepos({ quiet: true });
+      if (state.server.localRepos && state.repos.length) await scanLocalRepos({ quiet: true });
     }
 
     function renderChatMode() {
@@ -3260,7 +3524,8 @@
     async function sendChatMessage(event) {
       event.preventDefault();
       const message = els.chatInput.value.trim();
-      if (!message) return;
+      if (!message || !state.session || els.chatSend.disabled) return;
+      const { signal } = state.session;
 
       appendChat('user', message);
       els.chatInput.value = '';
@@ -3269,11 +3534,13 @@
 
       try {
         const response = await fetch('/chat', {
+          signal,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message, githubToken: state.token, repos: chatRepos() })
         });
         const body = await response.json().catch(() => ({}));
+        if (signal.aborted) return;
         thinking.remove();
 
         if (!response.ok) {
@@ -3285,11 +3552,14 @@
         if (body.kind === 'open' && body.url) window.open(body.url, '_blank', 'noreferrer');
         if (!state.server.online) { state.server.online = true; renderChatMode(); }
       } catch (error) {
+        if (signal.aborted) return;
         thinking.remove();
         appendChat('assistant', 'Start the local server to use chat commands: run npm start or use the launcher, then open http://localhost:8787.');
       } finally {
-        els.chatSend.disabled = false;
-        els.chatInput.focus();
+        if (!signal.aborted) {
+          els.chatSend.disabled = false;
+          els.chatInput.focus();
+        }
       }
     }
 
@@ -3304,6 +3574,7 @@
         openIssues: repo.openIssues,
         openPrs: repo.openPrs,
         reviewNeeded: repo.reviewNeeded,
+        reviewIncomplete: repo.reviewIncomplete,
         workflow: { status: repo.workflow.status, text: repo.workflow.text, url: repo.workflow.url || '' },
         pushedAt: repo.pushedAt,
         stars: repo.stars,
@@ -3313,11 +3584,12 @@
         isPrivate: repo.isPrivate,
         activity: repo.activity,
         attentionScore: repo.attention.score,
-        prs: repo.prs
+        prs: repo.reviewPrs
       }));
     }
 
     function setChatOpen(open) {
+      if (open && !state.session) return;
       els.chatShell.classList.toggle('hidden', !open);
       els.chatToggle.classList.toggle('hidden', open);
       if (open) {
@@ -3348,7 +3620,9 @@
 
     function saveCache() {
       try {
-        localStorage.setItem(STORAGE_CACHE, JSON.stringify({
+        // A remembered token may have been forgotten or replaced in another tab.
+        if (state.storage.getItem(STORAGE_TOKEN) !== state.token) return;
+        state.storage.setItem(STORAGE_CACHE, JSON.stringify({
           repos: state.repos,
           viewer: state.viewer,
           rate: state.rate,
@@ -3361,7 +3635,7 @@
 
     function loadCache() {
       try {
-        const cached = JSON.parse(localStorage.getItem(STORAGE_CACHE) || 'null');
+        const cached = JSON.parse(state.storage.getItem(STORAGE_CACHE) || 'null');
         if (!cached?.repos?.length) return;
         state.repos = cached.repos.filter((repo) => !repo.isArchived).map(decorateRepo);
         state.viewer = cached.viewer || null;
@@ -3374,32 +3648,53 @@
         updateLastUpdatedLabel();
         showMessage('Showing cached data while refreshing from GitHub.', 'info');
       } catch (error) {
-        localStorage.removeItem(STORAGE_CACHE);
+        state.storage.removeItem(STORAGE_CACHE);
       }
     }
 
     function forgetToken() {
-      if (state.local.bulk || state.local.scanning || state.local.pending.size) return;
-      localStorage.removeItem(STORAGE_TOKEN);
-      sessionStorage.removeItem(STORAGE_TOKEN);
-      localStorage.removeItem(STORAGE_CACHE);
+      if (!state.session || state.local.bulk || state.local.pending.size) return;
+      state.session.abort();
+      state.session = null;
+      if (state.storage.getItem(STORAGE_TOKEN) === state.token) {
+        state.storage.removeItem(STORAGE_TOKEN);
+        state.storage.removeItem(STORAGE_CACHE);
+      }
+      state.storage = null;
       state.token = '';
       state.repos = [];
+      state.warnings = [];
+      state.rate = { graphql: null, rest: null };
+      state.fromCache = false;
+      state.local.scanning = false;
       state.local.repos.clear();
       state.local.launchMessages.clear();
+      for (const url of state.local.iconUrls.values()) URL.revokeObjectURL(url);
+      state.local.iconUrls.clear();
       state.local.scanned = false;
+      closeLocalLibrary();
       els.localProgress.textContent = '';
       els.localResults.replaceChildren();
-      state.owners = [];
-      state.languages = [];
+      els.chatBody.innerHTML = chatIntro;
+      els.chatInput.value = '';
+      els.chatSend.disabled = false;
       state.viewer = null;
       state.pins.clear();
       state.updatedAt = null;
+      els.lastUpdated.title = '';
+      updateLastUpdatedLabel();
+      hideMessage();
+      setRefreshing(false);
+      setProgress(0, '');
       resetFilterFields();
+      rebuildFacets();
       closeDrawer();
+      els.drawerHead.replaceChildren();
+      els.drawerBody.replaceChildren();
       clearInterval(autoRefreshTimer);
+      clearInterval(tickerTimer);
       showTokenPanel();
-      renderLocalViews();
+      render();
       showToast('Token and cached data removed');
     }
 
@@ -3444,8 +3739,10 @@
     }
 
     async function copyText(text, button) {
+      const signal = state.session?.signal;
       try {
         await navigator.clipboard.writeText(text);
+        if (signal?.aborted) return;
         showToast('Copied to clipboard');
         if (button) {
           const original = button.innerHTML;
@@ -3453,7 +3750,7 @@
           setTimeout(() => { button.innerHTML = original; }, 1200);
         }
       } catch (error) {
-        showMessage(`Copy this manually: ${text}`, 'warn');
+        if (!signal?.aborted) showMessage(`Copy this manually: ${text}`, 'warn');
       }
     }
 

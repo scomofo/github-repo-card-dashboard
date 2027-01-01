@@ -13,7 +13,7 @@ export function openBrowser(url, { platform = process.platform, start = spawn } 
   const windows = platform === 'win32';
   const file = windows ? path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe') : '/usr/bin/open';
   const args = windows ? ['url.dll,FileProtocolHandler', url] : [url];
-  const child = start(file, args, { stdio: 'ignore', shell: false, windowsHide: true });
+  const child = start(file, args, { stdio: 'ignore', shell: false, windowsHide: true, env: withoutDashboardPort() });
   child.on('error', () => console.log(`Open ${url} in your browser.`));
 }
 
@@ -100,10 +100,10 @@ export async function serveStaticProject(directory, { open = openBrowser } = {})
 
 export async function launchProject(recordPath) {
   const saved = JSON.parse(await readFile(recordPath, 'utf8'));
-  if (saved.version !== 1) throw new Error('This launcher record is invalid. Install the app again from Repo Dashboard.');
+  if (saved.version !== 1 || saved.setupIncomplete) throw new Error('App setup is incomplete. Choose Launch app in Repo Dashboard to try the current project.');
   const current = await inspectProject(saved);
   if (!current.supported || current.fingerprint !== saved.fingerprint || current.kind !== saved.kind || current.manager !== saved.manager || current.script !== saved.script) {
-    throw new Error('Project setup has changed. Choose Install locally in Repo Dashboard to refresh it.');
+    throw new Error('Project setup has changed. Choose Launch app in Repo Dashboard to use the current project.');
   }
   if (saved.kind === 'static') {
     const { server } = await serveStaticProject(saved.directory);
@@ -112,7 +112,7 @@ export async function launchProject(recordPath) {
     process.once('SIGTERM', stop);
     return;
   }
-  if (!['npm', 'pnpm', 'yarn', 'bun'].includes(saved.manager) || !path.isAbsolute(saved.managerPath) || !['dev', 'start'].includes(saved.script)) throw new Error('This app launcher needs to be installed again.');
+  if (!['npm', 'pnpm', 'yarn', 'bun'].includes(saved.manager) || !path.isAbsolute(saved.managerPath) || !['dev', 'start'].includes(saved.script)) throw new Error('Choose Launch app in Repo Dashboard to refresh this launcher.');
   console.log(`Starting ${saved.fullName} with ${saved.manager} run ${saved.script}.\nKeep this Terminal window open. Press Control-C to stop.`);
   const { file: spawnFile, args: spawnArgs } = spawnTarget(saved.managerPath, ['run', saved.script]);
   // cmd.exe does not understand Node's default \" argument escaping: without
@@ -121,7 +121,8 @@ export async function launchProject(recordPath) {
   // already handles this; the launcher must too.
   const windowsVerbatimArguments = process.platform === 'win32' && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(spawnFile);
   const child = spawn(spawnFile, spawnArgs, { cwd: saved.directory, shell: false, detached: process.platform !== 'win32', windowsVerbatimArguments,
-    env: { ...withoutDashboardPort(), NODE_ENV: 'development', HOST: '127.0.0.1', BROWSER: 'none' }, stdio: ['inherit', 'pipe', 'pipe'] });
+    env: { ...withoutDashboardPort(), NODE_ENV: 'development', HOST: '127.0.0.1', BROWSER: 'none',
+      COREPACK_ENABLE_AUTO_PIN: '0', COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' }, stdio: ['inherit', 'pipe', 'pipe'] });
   child.stdout.pipe(process.stdout, { end: false });
   child.stderr.pipe(process.stderr, { end: false });
   watchProjectUrls([child.stdout, child.stderr], openBrowser);
@@ -138,7 +139,11 @@ export async function launchProject(recordPath) {
   process.once('exit', onExit);
   await new Promise((resolve, reject) => {
     child.once('error', reject);
-    child.once('close', (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0); resolve(); });
+    child.once('close', (code, signal) => {
+      process.exitCode = code ?? (signal ? 1 : 0);
+      if (saved.launchOnly && code > 0) console.error('Launch did not install dependencies or build this app. If needed, finish setup and try again.');
+      resolve();
+    });
   }).finally(() => {
     process.removeListener('SIGINT', onInt);
     process.removeListener('SIGTERM', onTerm);

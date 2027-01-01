@@ -1,6 +1,6 @@
 # GitHub Repo Card Dashboard
 
-A local repository dashboard for macOS and Windows: double-click a repository card to install it on your computer, including supported project dependencies and a launcher. Double-click an installed card to update its code and dependencies. Repository activity, failing CI, reviews, and issues stay together in the same view.
+A local repository dashboard for macOS and Windows. Double-click a runnable project to launch it, or a new repository to install it. **My apps** opens installed and linked apps even without a GitHub connection. Repository activity, failing CI, reviews and issues stay together in the same view.
 
 The dashboard is a browser interface backed by a local Node.js server. It requires Node.js and Git. Automatic setup supports Node.js apps with a root `package.json` and a `dev` or `start` script, Godot games with a root `project.godot` and a main scene, and static sites with a root `index.html`. Other repositories are downloaded locally with guidance for manual setup.
 
@@ -31,12 +31,23 @@ The installer signs its generated app locally for bundle integrity; it does not 
 
 The batch file uses the `PORT` environment variable when set (default `8787`). Repository checkouts are kept under `%USERPROFILE%\Developer\GitHub\OWNER\REPO`. Project setup records and install logs live in `%APPDATA%\Repo Dashboard Projects\OWNER\`, and generated app launchers in `%APPDATA%\Repo Dashboard Apps\OWNER\`.
 
-## Install, update, and run your repositories
+## Launch an existing app
+
+- **Already installed through Repo Dashboard** — select **My apps → Launch app**, or use **Launch app** on a repository card. Double-clicking the card or clicking its icon also launches the app. Choose **Update app** explicitly to fetch updates and refresh dependencies.
+- **Set up manually in your repository folder** — after a scan, a supported checkout with a matching GitHub origin can launch directly. A missing launcher, changed manifest, detached branch, unpublished commits or local edits do not require a fresh install. The dashboard can create a separate launch helper without opting the project into dependency updates.
+- **Installed elsewhere** — in **My apps**, choose **Link app…** for a macOS `.app` or `.command`, or a Windows `.exe`, `.lnk`, `.bat` or `.cmd`. Choose **Link project folder…** for a supported Node, Godot or static project, including folders outside your repository root. Choose a trusted target in the system dialog. A shortcut or launcher can start an app that needs custom setup.
+- **Attach an app to a repository** — open the card’s **Details** and use the same link controls. **Launch app** then opens your selection. If a runnable checkout also exists, **Launch checkout** opens that copy. Link a replacement if the app moves. **Unlink** keeps the app and project files.
+
+Launching starts the current copy without a Git update, dependency installation or dashboard build. Node projects run their own `dev` or `start` command and its associated hooks. Godot may import missing resources. The app still needs its own runtime, dependencies and configuration.
+
+**My apps** includes dashboard installations, local checkouts you have launched from a card, and apps or folders you linked explicitly. Links are saved in `linked-apps.json` under the Repo Dashboard Projects folder. Disconnecting GitHub leaves local installations and links available to this computer’s user. Linked folders are used only for launching. Repository updates always operate on verified checkouts under the configured Git root.
+
+## Install and update your repositories
 
 1. Connect GitHub in the dashboard to load your repository cards.
-2. **Double-click a repository card** to download its code and install its dependencies. Installation runs that project's package-manager lifecycle scripts, so use it for repositories you trust.
-3. When setup finishes, choose **Launch app**. The dashboard creates a reusable launcher at **`~/Applications/Repo Apps/OWNER/REPO.command`**; you can also double-click that file in Finder later.
-4. Double-click a clean, ready card again when you want to fetch updates and refresh its dependencies. If the checkout has local changes or unpublished commits, double-click launches the existing app instead. Restart a running project to use updated code.
+2. Choose **Install locally** to download a project and set up dependencies. Installation runs the project's package-manager lifecycle scripts, so use it for repositories you trust. To inspect source without setup, choose **Details → Download source only**.
+3. When setup finishes, choose **Launch app**. You can also open the generated launcher from Finder or Explorer.
+4. Choose **Update app** on a clean, eligible checkout to fetch updates and refresh dependencies. Restart a running project to use updated code.
 
 Choose **Details** to inspect a repository without installing or updating it. The card controls also expose these actions directly:
 
@@ -44,8 +55,8 @@ Choose **Details** to inspect a repository without installing or updating it. Th
 | --- | --- |
 | **Install locally** | Downloads the repository into `~/Developer/GitHub/OWNER/REPO` (macOS) or `%USERPROFILE%\Developer\GitHub\OWNER\REPO` (Windows), sets up supported dependencies, and creates its launcher. Existing source downloads are set up in place. |
 | **Update app** | Fetches from GitHub, fast-forwards an eligible checkout on its matching upstream branch, and refreshes project setup. |
-| **Launch app** | Starts the installed project's launch command in Terminal (macOS) or a new console window (Windows). |
-| **Update installed** | Updates eligible repositories in sequence and reports the result for each. |
+| **Launch app** | Opens the linked application or starts the current project from its local folder. |
+| **Update installed** | Updates eligible checkouts in sequence, including those outside active filters. Only projects previously installed through the dashboard receive app setup. Source-only downloads and manual checkouts get Git updates only, including after a stash retry. |
 | **Stash changes** | Shelves local edits and untracked files when you choose it. After a batch update skips dirty checkouts, **Stash it/them and update** offers to stash those changes and retry their updates. |
 | **Scan local status** | Refreshes local checkout status. |
 | **Explorer / Finder** | Opens the installed repository's folder in Explorer (Windows) or Finder (macOS). |
@@ -89,9 +100,9 @@ npm --version
 - Every attention card explains *why* it is there with reason chips.
 
 **Informative cards**
-- Owner avatar, language stripe, visibility, fork/archived/template flags.
-- Latest Actions run status plus a mini history of the last six runs.
-- Open PR count with how many are waiting on review, open issue count.
+- Owner avatar or project icon, language stripe, visibility, fork and template flags.
+- Actions status across workflows for the default branch’s current commit, plus up to six runs on that commit.
+- Open PR count, review counts across all fetched pages, and open issue count. Incomplete review results are labeled.
 - Stars, commits in the last 30 days, last push, default branch, topics.
 - Quick links to the repo, issues, PRs, latest workflow run, and a one-click HTTPS clone URL copy.
 
@@ -106,7 +117,7 @@ npm --version
 - Search across name, owner, description, language, branch, topics, license, CI state and activity (multi-word search matches all terms).
 - Use the bookmark button on a card, then choose **Pinned** to see those repositories. Pins stay in this browser for the connected account.
 - **Clear filters** resets the search, owner, language and quick filter and keeps your sort and card density.
-- Owner and language filters, quick-filter chips (needs attention, failing CI, review needed, open PRs/issues, active this week, stale, private, forks, archived) and eight sort orders.
+- Owner and language filters, quick-filter chips (on this computer, needs attention, failing CI, review needed, open PRs/issues, active this week, stale, private, forks) and eight sort orders. Archived repositories are excluded from dashboard cards and Actions requests.
 - Cards / compact density toggle.
 
 **Quality of life**
@@ -116,7 +127,7 @@ npm --version
 - GitHub API budget shown at the bottom of the page.
 - Keyboard shortcuts: `/` search, `R` refresh, `C` chat, `Esc` close.
 - Token can be remembered in `localStorage` or kept only for the current tab.
-- `Forget token` clears the token and cached repo data.
+- `Forget token` stops pending GitHub refreshes and clears the active session’s token, cached repo data and chat history.
 
 **Chat**
 - Local chat window for read-only questions, with clickable suggestions and rendered links.
@@ -182,18 +193,18 @@ npm test
 
 ## Security Note
 
-This is a personal local tool. If you choose to remember the token, it is stored in this browser's `localStorage`; otherwise it is kept in `sessionStorage` and forgotten when the tab closes.
+This is a personal local tool. If you choose to remember the token, the token and repository cache use this browser’s `localStorage`. Otherwise they use `sessionStorage` for this tab. Pins are saved per GitHub account.
 
 Do not publish a copy of this app with your token inside it. Use `Forget token` to clear the token from your browser. The OpenAI API key is read by the local server from your environment and is not stored by the app. No OpenAI key is needed for the dashboard's local install/update/launch controls or built-in read-only chat commands; individual projects may have their own requirements.
 
-The server binds to `127.0.0.1`. Local repository routes require the dashboard's same-origin session protection. The local manager rejects unexpected repository origins and paths that escape the configured root. Do not expose the local server through a public proxy or share a browser profile containing your token.
+The server binds to `127.0.0.1`. Local actions require the dashboard's same-origin session protection. Git operations reject unexpected origins and paths outside the configured root. Only the native picker supplies external app and folder paths. The dashboard removes its `OPENAI_API_KEY` and `PORT` from the environment it passes to project commands. Only launch code you trust. Do not expose the local server through a public proxy or share a browser profile containing your token.
 
 ## Limits
 
 - No hosted backend or OAuth flow; GitHub dashboard access uses a personal access token.
 - No bundled Node.js or Git, Developer ID signature, or notarized installer.
 - Automatic app setup covers root-level Node.js `dev`/`start` projects, Godot `project.godot` projects, and static `index.html` sites. Monorepo-specific setup, other languages, native app packaging, and external services may require manual steps.
-- Dependency installation and project launch execute repository code on your Mac. A successful install means setup completed and a launcher was created; the project may still require its own configuration to run.
+- Dependency installation and project launch execute repository code on your computer. A successful install means setup completed and a launcher was created. The project may still require its own configuration to run.
 - No team sharing.
 - Chat commands are read-only.
-- GitHub API rate limits still apply. Each refresh costs roughly one GraphQL point per five repos plus one REST call per non-archived repo for Actions status.
+- GitHub API rate limits still apply. A refresh pages through repositories and requests additional PR pages when more than five are open. Actions queries run only for non-archived repositories with a default-branch commit. Chat lists up to five examples per repository and checks up to eight repositories per issue or PR listing. Issue searches check up to 100 rows per repository, including PRs, and flag incomplete results.

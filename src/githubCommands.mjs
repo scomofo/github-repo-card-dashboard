@@ -60,7 +60,7 @@ export function buildPromptContext(repos) {
       repo.fullName,
       `issues=${repo.openIssues || 0}`,
       `prs=${repo.openPrs || 0}`,
-      `review=${repo.reviewNeeded || 0}`,
+      `review=${repo.reviewNeeded || 0}${repo.reviewIncomplete ? ' (partial)' : ''}`,
       `workflow=${repo.workflow?.status || 'unknown'}`,
       `language=${repo.language || 'Unknown'}`,
       `stars=${repo.stars || 0}`,
@@ -103,12 +103,14 @@ export async function executeDashboardCommand({ command, repos, githubToken, req
     const lines = [];
     for (const repo of scope) {
       const waiting = (repo.prs || []).filter((pr) => !pr.isDraft && pr.reviewDecision !== 'APPROVED');
-      if (!waiting.length) continue;
+      if (!waiting.length && !repo.reviewIncomplete) continue;
       lines.push(`**${repo.fullName}**`);
       for (const pr of waiting.slice(0, 5)) {
         const decision = pr.reviewDecision === 'CHANGES_REQUESTED' ? 'changes requested' : 'needs review';
         lines.push(`- #${pr.number} ${pr.title} (${pr.author || 'unknown'}, ${decision}) ${pr.url}`);
       }
+      if (repo.reviewNeeded > 5) lines.push(`Showing 5 of ${repo.reviewNeeded} awaiting review.`);
+      if (repo.reviewIncomplete) lines.push('Review data is incomplete. Check the repository on GitHub.');
     }
     return markdownResult(lines.length ? ['**Pull requests waiting on review**', ...lines].join('\n') : 'No pull requests are waiting on review in the dashboard data.');
   }
@@ -116,14 +118,14 @@ export async function executeDashboardCommand({ command, repos, githubToken, req
   if (safeCommand.action === 'summarize_repo') {
     const repo = findRepo(repos, safeCommand.repo);
     if (!repo) return markdownResult(`I could not find a repo matching "${safeCommand.repo || ''}".`);
-    const waiting = (repo.prs || []).filter((pr) => !pr.isDraft && pr.reviewDecision !== 'APPROVED').length;
+    const waiting = repo.reviewNeeded ?? (repo.prs || []).filter((pr) => !pr.isDraft && pr.reviewDecision !== 'APPROVED').length;
     return markdownResult([
       `**${repo.fullName}**${repo.isArchived ? ' (archived)' : ''}${repo.isPrivate ? ' · private' : ''}`,
       repo.description || 'No description.',
       `Language: ${repo.language || 'Unknown'}`,
       `Stars: ${repo.stars || 0} · Forks: ${repo.forks || 0}`,
       `Open issues: ${repo.openIssues || 0}`,
-      `Open PRs: ${repo.openPrs || 0}${waiting ? ` (${waiting} waiting on review)` : ''}`,
+      `Open PRs: ${repo.openPrs || 0}${waiting ? ` (${waiting} waiting on review)` : ''}${repo.reviewIncomplete ? ' · partial review data' : ''}`,
       `Commits in last 30 days: ${repo.commits30d || 0}`,
       `Actions: ${repo.workflow?.text || 'unknown'}`,
       `Last push: ${formatDate(repo.pushedAt)}`,
@@ -165,6 +167,7 @@ function overviewText(repos) {
   const live = repos.filter((repo) => !repo.isArchived);
   const failing = repos.filter((repo) => repo.workflow?.status === 'failure');
   const review = repos.reduce((sum, repo) => sum + (repo.reviewNeeded || 0), 0);
+  const reviewIncomplete = repos.some((repo) => repo.reviewIncomplete);
   const issues = repos.reduce((sum, repo) => sum + (repo.openIssues || 0), 0);
   const prs = repos.reduce((sum, repo) => sum + (repo.openPrs || 0), 0);
   const commits = repos.reduce((sum, repo) => sum + (repo.commits30d || 0), 0);
@@ -175,7 +178,7 @@ function overviewText(repos) {
   const lines = [
     '**Dashboard overview**',
     `${repos.length} repositories (${live.length} active, ${repos.length - live.length} archived).`,
-    `${failing.length} failing CI · ${prs} open PRs (${review} waiting on review) · ${issues} open issues.`,
+    `${failing.length} failing CI · ${prs} open PRs (${review} waiting on review${reviewIncomplete ? ', partial data' : ''}) · ${issues} open issues.`,
     `${commits} commits in the last 30 days across ${active.length} repos pushed this week; ${stale.length} repos stale for ${STALE_DAYS}+ days.`
   ];
   if (failing.length) lines.push(`Failing: ${failing.slice(0, 5).map((repo) => repo.fullName).join(', ')}${failing.length > 5 ? ', …' : ''}`);
@@ -189,9 +192,8 @@ async function listGithubItems({ command, repos, githubToken, requestGithub, ite
   const matchingRepos = command.repo ? [findRepo(repos, command.repo)].filter(Boolean) : repos;
   if (matchingRepos.length === 0) return markdownResult(`I could not find a repo matching "${command.repo}".`);
 
-  const reposToFetch = matchingRepos
-    .filter((repo) => item === 'issues' ? (repo.openIssues || 0) > 0 : (repo.openPrs || 0) > 0)
-    .slice(0, command.repo ? 1 : 8);
+  const eligible = matchingRepos.filter((repo) => item === 'issues' ? repo.openIssues > 0 : repo.openPrs > 0);
+  const reposToFetch = eligible.slice(0, 8);
 
   if (reposToFetch.length === 0) {
     return markdownResult(item === 'issues' ? 'No open issues found in the current dashboard data.' : 'No open PRs found in the current dashboard data.');
@@ -202,15 +204,29 @@ async function listGithubItems({ command, repos, githubToken, requestGithub, ite
     const path = item === 'issues'
       ? `/repos/${repo.fullName}/issues?state=open&per_page=10`
       : `/repos/${repo.fullName}/pulls?state=open&per_page=10`;
-    const rows = await requestGithub(path);
-    const filtered = item === 'issues' ? rows.filter((row) => !row.pull_request) : rows;
-    if (filtered.length === 0) continue;
+    // GitHub's issues endpoint interleaves PRs. Continue until we have the
+    // five examples chat shows, or explicitly report the bounded search.
+    const filtered = [];
+    let incomplete = false;
+    for (let page = 1; page <= 10; page++) {
+      const rows = await requestGithub(page === 1 ? path : `${path}&page=${page}`);
+      if (!Array.isArray(rows)) {
+        incomplete = true;
+        break;
+      }
+      filtered.push(...(item === 'issues' ? rows.filter((row) => !row.pull_request) : rows));
+      if (item === 'pulls' || filtered.length >= 5 || rows.length < 10) break;
+      incomplete = page === 10;
+    }
+    if (!filtered.length && !incomplete) continue;
     lines.push(`**${repo.fullName}**`);
     for (const row of filtered.slice(0, 5)) {
       const flags = item === 'pulls' && row.draft ? ' [draft]' : '';
       lines.push(`- #${row.number} ${row.title}${flags} (${row.user?.login || 'unknown'}) ${row.html_url}`);
     }
+    if (incomplete) lines.push(`Results are incomplete. See ${repo.url}/${item}`);
   }
+  if (eligible.length > reposToFetch.length) lines.push(`Checked ${reposToFetch.length} of ${eligible.length} repositories. Ask about a specific repository to see its items.`);
 
   return markdownResult(lines.length ? lines.join('\n') : `No open ${item === 'issues' ? 'issues' : 'PRs'} found.`);
 }

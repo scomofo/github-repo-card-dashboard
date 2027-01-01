@@ -193,6 +193,7 @@ test('checks origin identity without exposing credential-bearing URLs', async (t
   await git(f.checkout, 'remote', 'set-url', 'origin', 'https://secret-token@github.com/other/repo.git');
   const state = await f.status();
   assert.equal(state.state, 'blocked');
+  assert.equal(state.verified, false);
   assert.match(state.message, /origin/);
   assert.doesNotMatch(state.message, /secret-token/);
   await assert.rejects(f.manager.runAction({ fullName, action: 'update' }), (error) => {
@@ -231,9 +232,61 @@ test('validates repository names and actions before touching the filesystem', as
   const f = await fixture(t);
   for (const invalid of ['../escape', 'owner/..', 'owner/.', 'owner/.git', 'owner/repo/other', '/tmp/file', 'owner\\repo', '-owner/repo', 'owner/repo\n', null]) {
     await assert.rejects(f.manager.runAction({ fullName: invalid, action: 'clone' }), { statusCode: 400 });
-    await assert.rejects(f.manager.status([invalid]), { statusCode: 400 });
+    assert.throws(() => validateFullName(invalid), { statusCode: 400 });
   }
+  await assert.rejects(f.manager.status(null), { statusCode: 400 });
+  await assert.rejects(f.manager.status(Array(1001).fill(fullName)), { statusCode: 400 });
   await assert.rejects(f.manager.runAction({ fullName, action: 'reset' }), { statusCode: 400 });
+});
+
+test('a mixed scan limits invalid and reserved names to blocked rows without resolving their paths', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  const names = ['team/aux', fullName, '../escape', null, 'con/project', 'owner/other'];
+  const { repos } = await f.manager.status(names);
+  assert.deepEqual(repos.map((repo) => repo.fullName), names);
+  assert.equal(repos[1].state, 'ready');
+  assert.equal(repos[1].verified, true);
+  assert.equal(repos[5].state, 'not-installed');
+  assert.match(repos[0].message, /reserved Windows device name/);
+  for (const i of [0, 2, 3, 4]) {
+    assert.equal(repos[i].state, 'blocked');
+    assert.equal(repos[i].path, null);
+    assert.equal(repos[i].installed, false);
+    assert.equal(repos[i].verified, false);
+    assert.equal(repos[i].project, null);
+    await assert.rejects(f.manager.runAction({ fullName: names[i], action: 'update-app' }), { statusCode: 400 });
+  }
+});
+
+test('verified checkouts remain launchable when Git history prevents updates', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  const launched = [];
+  const manager = createLocalRepoManager({ ...f.options, projectInstaller: {
+    describe: async () => ({ canLaunch: true, ready: false, supported: true, managed: false }),
+    launch: async ({ directory }) => { launched.push(directory); return { message: 'Started' }; }
+  } });
+  const checkLaunch = async (state) => {
+    const repo = (await manager.status([fullName])).repos[0];
+    assert.equal(repo.state, state);
+    assert.equal(repo.verified, true);
+    assert.equal(repo.project.canLaunch, true);
+    await assert.rejects(manager.runAction({ fullName, action: 'update' }), { statusCode: 409 });
+    await manager.runAction({ fullName, action: 'launch' });
+  };
+  await writeFile(path.join(f.checkout, 'local.txt'), 'work in progress');
+  await checkLaunch('dirty');
+  await git(f.checkout, 'add', 'local.txt');
+  await git(f.checkout, 'commit', '-m', 'Local work');
+  await f.push();
+  await git(f.checkout, 'fetch', 'origin');
+  await checkLaunch('diverged');
+  await git(f.checkout, 'checkout', '--detach');
+  await checkLaunch('blocked');
+  await git(f.checkout, 'remote', 'set-url', 'origin', 'https://github.com/other/repo.git');
+  await assert.rejects(manager.runAction({ fullName, action: 'launch' }), /origin/);
+  assert.deepEqual(launched, Array(3).fill(f.checkout));
 });
 
 test('does not overwrite existing folders or act on a parent repository', async (t) => {
@@ -307,15 +360,24 @@ test('Git timeouts stop the process group and release the action lock', { skip: 
   await mkdir(bin);
   const started = path.join(f.temp, 'helper-started');
   const completed = path.join(f.temp, 'helper-survived');
-  const helper = `require('node:fs').writeFileSync(${JSON.stringify(started)}, 'started'); setTimeout(() => { try { require('node:fs').writeFileSync(${JSON.stringify(completed)}, 'survived'); } catch {} }, 1000);`;
-  await writeFile(path.join(bin, 'git'), `#!/usr/bin/env node
-const args = process.argv.slice(2);
-if (args.includes('--version')) console.log('git version test');
-else if (args.includes('--get-url')) console.log(args.at(-1));
-else {
-  require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}], { stdio: 'ignore' });
-  setTimeout(() => process.exit(1), 3000);
-}
+  // Start the helper with a POSIX subshell. Two Node startups can consume
+  // the entire 500ms timeout before the child runs on busy CI hosts.
+  await writeFile(path.join(bin, 'git'), `#!/bin/sh
+for arg do
+  case "$arg" in
+    --version) echo 'git version test'; exit 0 ;;
+    --get-url) get_url=1 ;;
+  esac
+done
+if [ "$get_url" = 1 ]; then echo "$arg"; exit 0; fi
+root="$(dirname "$0")/.."
+(
+  printf started > "$root/helper-started"
+  sleep 1
+  printf survived > "$root/helper-survived"
+) </dev/null >/dev/null 2>&1 &
+sleep 3
+exit 1
 `);
   await chmod(path.join(bin, 'git'), 0o755);
   const originalPath = process.env.PATH;
@@ -482,11 +544,46 @@ else { process.stderr.write(scenario.stderr); process.exit(128); }
 });
 
 test('repository names reject Windows reserved device names on every platform', () => {
-  for (const fullName of ['owner/CON', 'owner/prn', 'owner/Aux.md', 'owner/com1', 'owner/LPT9', 'owner/nul']) {
+  for (const fullName of ['owner/CON', 'owner/prn', 'owner/Aux.md', 'owner/com1', 'owner/LPT9', 'owner/nul', 'aux/demo']) {
     assert.throws(() => validateFullName(fullName), { statusCode: 400 }, fullName);
   }
   assert.equal(validateFullName('owner/demo'), 'owner/demo');
   assert.equal(validateFullName('owner/console'), 'owner/console');
+});
+
+test('Git and terminal children do not inherit the dashboard chat key or port', { skip: process.platform === 'win32' }, async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  const bin = path.join(f.temp, 'bin');
+  await mkdir(bin);
+  const marker = path.join(f.temp, 'env-checks');
+  const previous = { PATH: process.env.PATH, PORT: process.env.PORT, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+  const check = `#!/usr/bin/env node
+if (process.env.OPENAI_API_KEY || process.env.PORT) process.exit(1);
+require('node:fs').appendFileSync(${JSON.stringify(marker)}, require('node:path').basename(process.argv[1]) + '\\n');
+`;
+  await writeFile(path.join(bin, 'git'), check + `
+process.env.PATH = ${JSON.stringify(previous.PATH)};
+process.exit(require('node:child_process').spawnSync('git', process.argv.slice(2), { stdio: 'inherit' }).status);
+`, { mode: 0o755 });
+  await writeFile(path.join(bin, 'cmd.exe'), check, { mode: 0o755 });
+  let manager;
+  try {
+    process.env.PATH = `${bin}${path.delimiter}${previous.PATH}`;
+    process.env.PORT = '8787';
+    process.env.OPENAI_API_KEY = 'dummy-dashboard-key';
+    manager = createLocalRepoManager({ ...f.options, platform: 'win32' });
+    assert.equal(process.env.OPENAI_API_KEY, 'dummy-dashboard-key');
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  await manager.runAction({ fullName, action: 'terminal' });
+  const checks = await readFile(marker, 'utf8');
+  assert.match(checks, /^git$/m);
+  assert.match(checks, /^cmd\.exe$/m);
 });
 
 test('folder and terminal openers are platform specific', () => {

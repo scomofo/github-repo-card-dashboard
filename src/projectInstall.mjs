@@ -44,6 +44,13 @@ async function contents(file) {
 }
 
 async function exists(file) { return Boolean(await lstat(file).catch(() => null)); }
+async function executable(file, platform) {
+  if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
+  try {
+    await access(file, platform === 'win32' ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch { return false; }
+}
 function shellQuote(value) { return `'${value.replaceAll("'", "'\\''")}'`; }
 
 async function isStaticManifest(directory, manifest) {
@@ -96,16 +103,17 @@ export async function inspectProject(input, { env = process.env, platform = proc
   for (const [name, data] of files) hash.update(name).update('\0').update(data || '<absent>').update('\0');
   const fingerprint = hash.digest('hex');
   const unsupported = (message, kind = 'unsupported') => ({ kind, supported: false, ready: false, fingerprint, message });
-  if (!files.get('package.json')) {
-    if (files.get('project.godot')) {
-      const godotPath = await findGodotExecutable({ env, platform });
-      if (!godotPath) return unsupported('Install Godot 4.x or set REPO_DASHBOARD_GODOT to the full path of its executable. Restart the dashboard and choose Install locally to set up this game.', 'godot');
-      if (!hasGodotMainScene(files.get('project.godot'))) {
-        return unsupported('This Godot project has no configured main scene. Open project.godot in the Godot editor, set Application → Run → Main Scene in Project Settings, then choose Install locally.', 'godot');
-      }
-      return { kind: 'godot', supported: true, ready: false, godotPath, fingerprint,
-        message: 'Install locally to import the game resources and create a launcher for its main scene.' };
+  async function inspectGodot() {
+    const godotPath = await findGodotExecutable({ env, platform });
+    if (!godotPath) return unsupported('Install Godot 4.x or set REPO_DASHBOARD_GODOT to the full path of its executable. Restart the dashboard to launch this game.', 'godot');
+    if (!hasGodotMainScene(files.get('project.godot'))) {
+      return unsupported('This Godot project has no configured main scene. Open project.godot in the Godot editor and set Application → Run → Main Scene in Project Settings.', 'godot');
     }
+    return { kind: 'godot', supported: true, ready: false, godotPath, fingerprint,
+      message: 'Launch app plays the main scene. Godot imports missing resources first.' };
+  }
+  if (!files.get('package.json')) {
+    if (files.get('project.godot')) return inspectGodot();
     const pythonMarkers = ['requirements.txt', 'pyproject.toml', 'setup.py'].filter((name) => files.get(name));
     if (pythonMarkers.length) {
       return unsupported(`This is a Python project (${pythonMarkers.join(', ')} detected). Automatic setup covers Node.js, static HTML, and Godot projects. Set up its environment in Terminal (for example python3 -m venv .venv, then install the requirements), then use the dashboard to keep its source updated.`, 'python');
@@ -120,6 +128,8 @@ export async function inspectProject(input, { env = process.env, platform = proc
   if (modules && (!modules.isDirectory() || modules.isSymbolicLink())) return unsupported('node_modules is a symlink or is not a directory. Move it aside in Terminal before installing this app.');
   const script = ['dev', 'start'].find((name) => typeof manifest.scripts?.[name] === 'string' && manifest.scripts[name].trim());
   if (!script) {
+    // Godot projects may use package.json for separate development tools.
+    if (files.get('project.godot')) return inspectGodot();
     if (await isStaticManifest(directory, manifest)) return { kind: 'static', supported: true, ready: false, fingerprint,
       message: 'Install a local browser launcher for this HTML app. Its package.json contains development checks only; no dependencies are needed to run it.' };
     return unsupported('Source is downloaded, but package.json has no dev or start script and does not describe a build-free HTML app. Follow the README to run this project.');
@@ -140,18 +150,17 @@ export async function inspectProject(input, { env = process.env, platform = proc
     message: `Install dependencies with ${manager} and create a launcher for ${manager} run ${script}.` };
 }
 
-/** Environment for user- and app-facing child processes (terminal, file
- * manager, launched apps): the dashboard's own PORT must never leak.
- * App dev scripts honor an explicit $PORT, so a leaked 8787 would hijack
- * every app's dev server onto the dashboard's port. */
+/** Keep the dashboard's port and chat credentials out of child processes.
+ * A copied Windows environment can have several casings of the same key. */
 export function withoutDashboardPort(env = process.env) {
-  const { PORT: _dashboardPort, ...rest } = env;
-  return rest;
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !/^(?:PORT|OPENAI_API_KEY)$/i.test(name)));
 }
 
 // cmd's START can return zero even when the new console exits with an error.
 // Observe that console directly and leave long-running apps independent.
 export async function openWindowsLauncher(launcherPath, env, { hidden = false } = {}) {
+  const launchEnv = withoutDashboardPort(env);
+  delete launchEnv.ELECTRON_RUN_AS_NODE;
   const powershell = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const script = [
     "$ErrorActionPreference = 'Stop'",
@@ -162,7 +171,7 @@ export async function openWindowsLauncher(launcherPath, env, { hidden = false } 
   let result;
   try {
     result = await runBounded(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
-      cwd: path.dirname(launcherPath), env: { ...env, REPO_DASHBOARD_LAUNCH_FILE: path.basename(launcherPath) },
+      cwd: path.dirname(launcherPath), env: { ...launchEnv, REPO_DASHBOARD_LAUNCH_FILE: path.basename(launcherPath) },
       platform: 'win32', timeoutMs: 15_000, windowsHide: true
     });
   } catch {
@@ -197,13 +206,12 @@ export function spawnTarget(file, args, platform = process.platform) {
  * extensions explicitly so lookup works without shell:true. */
 export async function findManagerPath(manager, { env = process.env, platform = process.platform } = {}) {
   const names = platform === 'win32' ? [`${manager}.cmd`, `${manager}.bat`, `${manager}.exe`, manager] : [manager];
-  const mode = platform === 'win32' ? constants.F_OK : constants.X_OK;
   // Windows names the variable "Path"; a copied env object is case-sensitive.
   const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') || 'PATH';
   for (const folder of (env[pathKey] || '').split(path.delimiter).filter((part) => path.isAbsolute(part))) {
     for (const name of names) {
       const candidate = path.join(folder, name);
-      try { await access(candidate, mode); return candidate; } catch { /* Try the next candidate. */ }
+      if (await executable(candidate, platform)) return candidate;
     }
   }
   return null;
@@ -319,24 +327,30 @@ export function createProjectInstaller({
   // user's package registry authentication/environment for their own projects.
   const pending = new Set();
 
-  async function outputDirectory(base, directory) {
-    for (const folder of [base, directory]) {
+  async function outputDirectory(...folders) {
+    for (const folder of folders) {
       await mkdir(folder, { recursive: true, mode: 0o700 });
       const info = await lstat(folder);
       if (!info.isDirectory() || info.isSymbolicLink()) throw new ProjectInstallError('The app state or launcher folder is a symlink or is not a regular directory. Choose a regular folder before setup.');
     }
   }
 
-  function paths(fullName) {
+  function paths(fullName, launchOnly = false) {
     const [owner, repo] = fullName.split('/');
     const launcherExt = platform === 'win32' ? '.bat' : '.command';
-    return { recordPath: path.join(stateRoot, owner, `${repo}.json`), logPath: path.join(stateRoot, owner, `${repo}.install.log`), launcherPath: path.join(launchersRoot, owner, `${repo}${launcherExt}`) };
+    const ownerDir = path.join(stateRoot, owner);
+    // Explicit launches can use a different checkout or a changed manifest.
+    // Keep both helper files separate from the saved installation and launcher.
+    const recordDir = launchOnly ? path.join(ownerDir, 'launch') : ownerDir;
+    const launcherDir = launchOnly ? recordDir : path.join(launchersRoot, owner);
+    return { recordPath: path.join(recordDir, `${repo}.json`), logPath: path.join(ownerDir, `${repo}.install.log`),
+      launcherPath: path.join(launcherDir, `${repo}${launcherExt}`) };
   }
 
   async function findManager(manager) {
     const found = await findManagerPath(manager, { env: childEnv, platform });
     if (found) return found;
-    throw new ProjectInstallError(`${manager} is required by this repository but is not installed or not on PATH. Install ${manager}, reopen Repo Dashboard, and choose Install locally again.`, 503);
+    throw new ProjectInstallError(`${manager} is required by this repository but is not installed or not on PATH. Install ${manager}, reopen Repo Dashboard, and try again.`, 503);
   }
 
   async function yarnMajor(managerPath, directory) {
@@ -348,9 +362,43 @@ export function createProjectInstaller({
     return major;
   }
 
-  function descriptor(project, launcherPath, ready = false) {
+  function descriptor({ fullName, project, managed, ready, legacy }) {
     const { fingerprint, hasDependencies, hasLock, needsBuild, godotPath, ...publicFields } = project;
-    return { ...publicFields, ready, ...(project.supported ? { launcherPath } : {}) };
+    const fields = { ...publicFields, managed, ready, canLaunch: project.supported };
+    if (!project.supported) return fields;
+    const { launcherPath } = paths(fullName, !ready);
+    let message = project.message;
+    if (legacy) message = 'Choose Launch app to upgrade this editor launcher and play the game.';
+    else if (ready) message = 'App installed locally. Double-click its launcher or choose Launch app.';
+    else if (project.kind === 'node') {
+      message = `Launch app runs ${project.manager} run ${project.script} without installing dependencies or building. If setup is needed, choose Install locally.`;
+    } else if (project.kind === 'static') message = 'Launch app serves this site locally without installing dependencies.';
+    return { ...fields, launcherPath, message };
+  }
+
+  async function installationRecord({ fullName, directory }, launchOnly = false) {
+    try {
+      const saved = JSON.parse(await readFile(paths(fullName, launchOnly).recordPath, 'utf8'));
+      if (saved?.version === 1 && Boolean(saved.launchOnly) === launchOnly && saved.directory === directory && saved.fullName === fullName
+        && ['node', 'godot', 'static'].includes(saved.kind) && typeof saved.fingerprint === 'string') return saved;
+    } catch { /* No usable setup record. */ }
+    return null;
+  }
+
+  function launcherText(project, directory, recordPath) {
+    return project.kind === 'godot'
+      ? buildGodotLauncher({ platform, godotPath: project.godotPath, directory })
+      : buildLauncher({ platform, nodePath: process.execPath,
+        scriptPath: path.join(runtimeRoot, 'scripts', 'project-launcher.mjs'), recordPath });
+  }
+
+  async function saveLauncher({ directory, fullName, project }, managerPath, launchOnly) {
+    const { recordPath, launcherPath } = paths(fullName, launchOnly);
+    const record = { version: 1, directory, fullName, kind: project.kind, manager: project.manager, managerPath, script: project.script,
+      godotPath: project.godotPath, fingerprint: project.fingerprint,
+      ...(launchOnly ? { launchOnly: true } : { installedAt: new Date().toISOString() }) };
+    await atomicWrite(launcherPath, launcherText(project, directory, recordPath), 0o700);
+    await atomicWrite(recordPath, `${JSON.stringify(record, null, 2)}\n`, 0o600);
   }
 
   async function importGodotResources({ directory, fullName, godotPath }) {
@@ -363,44 +411,42 @@ export function createProjectInstaller({
     }
   }
 
-  async function describe(input, forLaunch = false) {
+  async function inspectInstallation(input) {
     const { directory, fullName } = identity(input);
+    const saved = await installationRecord({ directory, fullName });
     let project;
     try { project = await inspectProject({ directory, fullName }, { env, platform }); }
-    catch (error) { return { kind: 'unsupported', supported: false, ready: false, message: error instanceof ProjectInstallError ? error.message : 'Project setup files could not be read. Check folder permissions in Terminal.' }; }
+    catch (error) {
+      project = { kind: 'unsupported', supported: false, message: error instanceof ProjectInstallError ? error.message : 'Project setup files could not be read. Check folder permissions in Terminal.' };
+    }
     const { recordPath, launcherPath } = paths(fullName);
-    if (!project.supported) return descriptor(project, launcherPath);
-    let saved;
-    try { saved = JSON.parse(await readFile(recordPath, 'utf8')); } catch { /* Not installed yet. */ }
-    let ready = saved?.version === 1 && saved.directory === directory && saved.fullName === fullName && saved.fingerprint === project.fingerprint
+    let ready = project.supported && Boolean(saved) && !saved.setupIncomplete && saved.fingerprint === project.fingerprint
       && saved.kind === project.kind && saved.script === project.script && saved.manager === project.manager
       && saved.godotPath === project.godotPath;
-    let readyMessage = 'App installed locally. Double-click its launcher or choose Launch app.';
+    let legacy = false;
     if (ready) {
       const launcher = await readFile(launcherPath, 'utf8').catch(() => '');
-      if (project.kind === 'godot') {
-        const current = buildGodotLauncher({ platform, godotPath: project.godotPath, directory });
-        const legacy = launcher === legacyGodotLauncher(platform, project.godotPath, directory);
-        ready = launcher === current || legacy;
-        if (legacy) readyMessage = 'Choose Launch app to upgrade this editor launcher and play the game.';
-        if (forLaunch && ready) {
-          if (legacy || !await exists(path.join(directory, '.godot'))) {
-            await importGodotResources({ directory, fullName, godotPath: project.godotPath });
-          }
-          if (legacy) {
-            await outputDirectory(launchersRoot, path.dirname(launcherPath));
-            await atomicWrite(launcherPath, current, 0o700);
-          }
-        }
-      } else {
-        ready = launcher.includes(LAUNCHER_MARKER);
+      legacy = project.kind === 'godot' && launcher === legacyGodotLauncher(platform, project.godotPath, directory);
+      ready = legacy || (launcher === launcherText(project, directory, recordPath) && await executable(launcherPath, platform));
+    }
+    if (ready && project.kind === 'node') {
+      ready = await executable(saved.managerPath, platform);
+      if (ready && project.hasDependencies) {
+        ready = await exists(path.join(directory, 'node_modules')) || (project.manager === 'yarn' && await exists(path.join(directory, '.pnp.cjs')));
       }
     }
-    if (ready && project.kind === 'node' && project.hasDependencies) {
-      ready = await exists(path.join(directory, 'node_modules')) || (project.manager === 'yarn' && await exists(path.join(directory, '.pnp.cjs')));
+    return { directory, fullName, project, managed: Boolean(saved), ready, legacy };
+  }
+
+  async function describe(input) {
+    const status = await inspectInstallation(input);
+    const project = descriptor(status);
+    if (!project.ready && project.canLaunch) {
+      const helper = await installationRecord(status, true);
+      if (helper?.fingerprint !== status.project.fingerprint || helper?.godotPath !== status.project.godotPath
+        || !await executable(project.launcherPath, platform)) delete project.launcherPath;
     }
-    return { ...descriptor(project, launcherPath, Boolean(ready)), message: ready ? readyMessage
-      : saved ? 'Project setup changed or installed files are missing. Choose Install locally to refresh dependencies and the launcher.' : project.message };
+    return project;
   }
 
   async function install(input) {
@@ -411,13 +457,15 @@ export function createProjectInstaller({
     try {
       const project = await inspectProject({ directory, fullName }, { env, platform });
       const { recordPath, logPath, launcherPath } = paths(fullName);
-      if (!project.supported) return descriptor(project, launcherPath);
+      if (!project.supported) return describe(input);
       const existingLauncher = await readFile(launcherPath, 'utf8').catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
       if (existingLauncher !== null && !existingLauncher.includes(LAUNCHER_MARKER)) throw new ProjectInstallError('A different file already uses this launcher name. Move it aside before installing this app.');
       await outputDirectory(stateRoot, path.dirname(recordPath));
       await outputDirectory(launchersRoot, path.dirname(launcherPath));
-      // Invalidate a previous success before running a possibly failing repair.
-      await rm(recordPath, { force: true });
+      // A failed repair invalidates readiness but preserves the user's choice
+      // to manage this app. A first failed install creates no such record.
+      const previous = await installationRecord({ directory, fullName });
+      if (previous) await atomicWrite(recordPath, JSON.stringify({ ...previous, setupIncomplete: true }), 0o600);
       let managerPath;
       if (project.kind === 'godot') await importGodotResources({ directory, fullName, godotPath: project.godotPath });
       if (project.kind === 'node') {
@@ -462,14 +510,7 @@ export function createProjectInstaller({
           throw new ProjectInstallError('The package manager finished without creating dependency files. Review the project setup in Terminal.');
         }
       }
-      const record = { version: 1, directory, fullName, kind: project.kind, manager: project.manager, managerPath, script: project.script,
-        godotPath: project.godotPath, fingerprint: project.fingerprint, installedAt: new Date().toISOString() };
-      const launcher = project.kind === 'godot'
-        ? buildGodotLauncher({ platform, godotPath: project.godotPath, directory })
-        : buildLauncher({ platform, nodePath: process.execPath,
-          scriptPath: path.join(runtimeRoot, 'scripts', 'project-launcher.mjs'), recordPath });
-      await atomicWrite(launcherPath, launcher, 0o700);
-      await atomicWrite(recordPath, `${JSON.stringify(record, null, 2)}\n`, 0o600);
+      await saveLauncher({ directory, fullName, project }, managerPath, false);
       const installedMessage = `Installed ${fullName} locally. Double-click ${launcherPath} to run it.`;
       return { ...await describe({ directory, fullName }), message: installedMessage };
     } finally { pending.delete(key); }
@@ -520,24 +561,46 @@ export function createProjectInstaller({
   }
 
   async function launch(input) {
-    const project = await describe(input, true);
-    if (!project.ready) throw new ProjectInstallError(project.message);
+    if (pending.has(identity(input).fullName.toLowerCase())) throw new ProjectInstallError('Wait for project setup to finish before launching.');
+    const status = await inspectInstallation(input);
+    const { directory, fullName, legacy } = status;
+    const project = descriptor(status);
+    if (!project.canLaunch) throw new ProjectInstallError(project.message);
+    if (childEnv.REPO_DASHBOARD_NO_OPEN !== '1' && !['darwin', 'win32'].includes(platform)) {
+      throw new ProjectInstallError('Launch app is available when this dashboard runs on macOS or Windows.', 400);
+    }
+    if (project.kind === 'godot' && (legacy || !await exists(path.join(directory, '.godot')))) {
+      await importGodotResources({ directory, fullName, godotPath: status.project.godotPath });
+    }
+    if (legacy) {
+      await outputDirectory(launchersRoot, path.dirname(project.launcherPath));
+      await atomicWrite(project.launcherPath, buildGodotLauncher({ platform, godotPath: status.project.godotPath, directory }), 0o700);
+    }
+    if (!project.ready) {
+      // This path only prepares a launcher. Never run install, build or repair
+      // to open a user's existing project, even when dependencies are missing.
+      const managerPath = project.kind === 'node' ? await findManager(project.manager) : undefined;
+      const launchDir = path.dirname(project.launcherPath);
+      await outputDirectory(stateRoot, path.dirname(launchDir), launchDir);
+      await saveLauncher(status, managerPath, true);
+    }
+    const setupHint = project.kind === 'node' && !project.ready
+      ? ' If dependencies or a build are missing, finish setup manually or choose Install locally.' : '';
     if (childEnv.REPO_DASHBOARD_NO_OPEN !== '1') {
       if (platform === 'darwin') {
         try { await runBounded('/usr/bin/open', ['-a', 'Terminal', project.launcherPath], { env: childEnv, timeoutMs: 10_000, platform }); }
         catch { throw new ProjectInstallError('macOS could not open the app launcher. Double-click its .command file in Finder.', 502); }
       } else if (platform === 'win32') {
-        const launchEnv = withoutDashboardPort(env);
-        delete launchEnv.ELECTRON_RUN_AS_NODE;
-        const outcome = await openWindowsLauncher(project.launcherPath, launchEnv);
+        const outcome = await openWindowsLauncher(project.launcherPath, env).catch(error => {
+          if (error instanceof ProjectInstallError) error.message += setupHint;
+          throw error;
+        });
         return { ...project, message: outcome === 'finished'
           ? 'The launcher finished successfully. Check the app window or browser.'
-          : 'The launcher is running. Startup output is in the app’s Command Prompt window.' };
-      } else {
-        throw new ProjectInstallError('Launch app is available when this dashboard runs on macOS or Windows.', 400);
+          : 'The launcher is running. Startup output is in the app’s Command Prompt window.' + setupHint };
       }
     }
-    return { ...project, message: `Opening ${identity(input).fullName}. App output appears in Terminal.` };
+    return { ...project, message: `Opening ${path.basename(directory)}. App output appears in Terminal.${setupHint}` };
   }
 
   return { describe, install, launch, repairLockfile };

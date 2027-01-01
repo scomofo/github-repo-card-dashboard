@@ -107,9 +107,11 @@ export function validateFullName(value) {
   const parts = value.split('/');
   const [owner, name] = parts;
   if (parts.length !== 2 || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(owner)
-    || !/^[a-z\d_.-]{1,100}$/i.test(name) || name === '.' || name === '..' || name.toLowerCase() === '.git'
-    || isWindowsReservedName(name)) {
+    || !/^[a-z\d_.-]{1,100}$/i.test(name) || name === '.' || name === '..' || name.toLowerCase() === '.git') {
     throw new LocalRepoError('Choose a repository using its GitHub owner/name.', 400);
+  }
+  if (isWindowsReservedName(owner) || isWindowsReservedName(name)) {
+    throw new LocalRepoError('Local actions are unavailable because the owner or repository name is a reserved Windows device name.', 400);
   }
   return value;
 }
@@ -239,7 +241,7 @@ export function createLocalRepoManager({
   const locks = new Set();
   const cache = new Map();
   let gitCheck;
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const env = Object.fromEntries(Object.entries(withoutDashboardPort()).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, {
     GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'Never', GIT_OPTIONAL_LOCKS: '0',
     GIT_SSH_COMMAND: 'ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=15',
@@ -323,12 +325,20 @@ export function createLocalRepoManager({
     return null;
   }
 
+  function emptyStatus(fullName) {
+    return { fullName, path: null, installed: false, verified: false, state: 'not-installed', branch: null, dirty: false,
+      ahead: 0, behind: 0, project: null, icon: false, message: 'Source has not been downloaded to this computer.' };
+  }
+
   async function inspect(fullName) {
-    const base = { fullName, path: repoPath(fullName), installed: false, state: 'not-installed', branch: null, dirty: false, ahead: 0, behind: 0, project: null, icon: false, message: 'Source has not been downloaded to this computer.' };
+    const base = { ...emptyStatus(fullName), path: repoPath(fullName) };
     try {
       if (!await locationExists(fullName)) return base;
       base.installed = true;
       const directory = await verifyRepository(fullName);
+      // Launching an existing checkout only requires a verified location and
+      // origin. A detached HEAD or missing upstream still blocks updates.
+      base.verified = true;
       base.icon = (await findProjectIcon(directory)) !== null;
       try { base.project = await projectInstaller.describe({ directory, fullName }); }
       catch (error) {
@@ -371,7 +381,7 @@ export function createLocalRepoManager({
 
   async function status(fullNames) {
     if (!Array.isArray(fullNames) || fullNames.length > 1000) throw new LocalRepoError('Provide up to 1,000 GitHub repository names.', 400);
-    const names = [...new Set(fullNames.map(validateFullName))];
+    const names = [...new Set(fullNames)];
     const available = await gitAvailable();
     const repos = new Array(names.length);
     // Entries for repositories that are no longer requested would otherwise
@@ -386,6 +396,14 @@ export function createLocalRepoManager({
         const current = index++;
         if (current >= names.length) return;
         const name = names[current];
+        // A GitHub name that cannot be represented locally must not cancel
+        // other scans. Validate before looking up a cache key or building a path.
+        try { validateFullName(name); }
+        catch (error) {
+          if (!(error instanceof LocalRepoError)) throw error;
+          repos[current] = { ...emptyStatus(typeof name === 'string' ? name : null), state: 'blocked', message: error.message };
+          continue;
+        }
         const cached = cache.get(name.toLowerCase());
         if (cached && Date.now() - cached.at < cacheTtlMs) repos[current] = cached.value;
         else {
@@ -416,10 +434,13 @@ export function createLocalRepoManager({
     return `Downloaded ${fullName}. Source-only download does not install app dependencies.`;
   }
 
-  async function updateRepository(fullName) {
+  async function updateRepository(fullName, { requireManaged = false } = {}) {
     const directory = await verifyRepository(fullName);
     const before = await inspect(fullName);
     if (before.dirty || before.state === 'blocked' || before.state === 'diverged') throw new LocalRepoError(before.message);
+    if (requireManaged && !before.project?.managed) {
+      throw new LocalRepoError('This checkout is source-only. Choose Install locally to enable app updates, or Update source only to fetch code without running setup.');
+    }
     const target = await upstream(directory, before.branch);
     // Only the tracked origin branch is fetched. Preserve local work and ignore
     // repository settings that would stash, squash or execute Git hooks.
@@ -492,7 +513,7 @@ export function createLocalRepoManager({
         const project = await installProject(fullName);
         message = project.message || `Installed ${fullName}. Its app launcher is ready.`;
       } else if (action === 'update-app') {
-        const updated = await updateRepository(fullName);
+        const updated = await updateRepository(fullName, { requireManaged: true });
         stage = 'install';
         try {
           const project = await installProject(fullName);
@@ -525,7 +546,7 @@ export function createLocalRepoManager({
         const openerName = platform === 'win32'
           ? (action === 'terminal' ? 'Command Prompt' : 'Explorer')
           : (action === 'terminal' ? 'Terminal' : 'Finder');
-        try { await execBounded(target.file, target.args, { timeout: 10_000, maxBuffer: 64 * 1024, env: withoutDashboardPort(env) }); }
+        try { await execBounded(target.file, target.args, { timeout: 10_000, maxBuffer: 64 * 1024, env }); }
         catch { throw new LocalRepoError(`${openerName} could not open this folder. Open the displayed repository path manually.`, 502); }
         message = `Opened ${fullName} in ${openerName}.`;
       }
@@ -578,5 +599,5 @@ export function createLocalRepoManager({
     return { bytes, contentType: ICON_CONTENT_TYPES[path.extname(candidate)] };
   }
 
-  return { status, runAction, readLog, readIcon };
+  return { root: repoRoot, status, runAction, readLog, readIcon };
 }

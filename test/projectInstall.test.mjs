@@ -7,7 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { buildGodotLauncher, buildLauncher, createProjectInstaller, findManagerPath, inspectProject, spawnTarget, windowsQuote, withoutDashboardPort } from '../src/projectInstall.mjs';
+import { buildGodotLauncher, buildLauncher, createProjectInstaller, findManagerPath, inspectProject, openWindowsLauncher, spawnTarget, windowsQuote, withoutDashboardPort } from '../src/projectInstall.mjs';
 import { loopbackUrl, serveStaticProject } from '../scripts/project-launcher.mjs';
 
 const exec = promisify(execFile);
@@ -55,11 +55,14 @@ test('npm setup runs lifecycle scripts, creates a runnable launcher, and leaves 
   await writeFile(path.join(f.directory, 'app.cjs'), "require('node:fs').writeFileSync(require('node:path').join(process.env.APP_TEST_ROOT, 'app-ran'), 'yes')");
   const before = await f.describe();
   assert.equal(before.kind, 'node');
+  assert.equal(before.managed, false);
+  assert.equal(before.canLaunch, true);
   assert.equal(before.ready, false);
   assert.equal(before.script, 'dev');
   await assert.rejects(readFile(path.join(f.temp, 'setup-ran')), { code: 'ENOENT' });
   const result = await f.install();
   assert.equal(result.ready, true);
+  assert.equal(result.managed, true);
   assert.equal(await readFile(path.join(f.temp, 'setup-ran'), 'utf8'), 'yes');
   if (process.platform !== 'win32') assert.ok((await stat(result.launcherPath)).mode & 0o100);
   assert.equal(await readFile(path.join(f.directory, 'package.json'), 'utf8'), JSON.stringify(manifest));
@@ -68,6 +71,86 @@ test('npm setup runs lifecycle scripts, creates a runnable launcher, and leaves 
   await executeLauncher(result.launcherPath, { env: f.env });
   assert.equal(await readFile(path.join(f.temp, 'app-ran'), 'utf8'), 'yes');
   assert.equal((await f.installer.launch(f.input)).ready, true);
+});
+
+test('launch runs a manually configured Node project without install, build, lockfile changes or dashboard credentials', async (t) => {
+  const f = await fixture(t, { name: 'demo', dependencies: { helper: 'file:./helper' }, scripts: {
+    start: 'node app.cjs', postinstall: 'node setup.cjs', build: 'node setup.cjs'
+  } });
+  const env = { ...f.env, OPENAI_API_KEY: 'fake-dashboard-key', PORT: '8787' };
+  await writeFile(path.join(f.directory, 'setup.cjs'), "require('node:fs').writeFileSync('setup-ran', 'yes')");
+  await writeFile(path.join(f.directory, 'app.cjs'), `
+    if (process.env.OPENAI_API_KEY || process.env.PORT) process.exit(1);
+    if (process.env.COREPACK_ENABLE_AUTO_PIN !== '0') process.exit(2);
+    require('node:fs').writeFileSync('started', 'yes');
+  `);
+  const lock = path.join(f.directory, 'package-lock.json');
+  await writeFile(lock, '{}');
+  assert.equal((await f.describe()).launcherPath, undefined, 'Details should not refer to a nonexistent file');
+  const result = await f.installer.launch(f.input);
+  assert.equal((await f.describe()).launcherPath, result.launcherPath);
+  assert.equal(result.ready, false);
+  assert.equal(result.managed, false);
+  assert.equal(result.canLaunch, true);
+  assert.match(result.message, /dependencies or a build/);
+  await executeLauncher(result.launcherPath, { env });
+  assert.equal(await readFile(path.join(f.directory, 'started'), 'utf8'), 'yes');
+  for (const name of ['node_modules', 'setup-ran']) {
+    await assert.rejects(stat(path.join(f.directory, name)), { code: 'ENOENT' });
+  }
+  assert.equal(await readFile(lock, 'utf8'), '{}');
+  await assert.rejects(stat(path.join(f.stateRoot, 'owner/demo.json')), { code: 'ENOENT' });
+  assert.equal((await f.describe()).managed, false, 'launch does not opt the project into dependency updates');
+});
+
+test('an explicitly selected external site launches independently of an installed app for the same repo', async (t) => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.directory, 'index.html'), '<h1>managed app</h1>');
+  const installed = await f.install();
+  const record = await readFile(path.join(f.stateRoot, 'owner/demo.json'), 'utf8');
+  const directory = path.join(f.temp, 'separate checkout');
+  await mkdir(directory);
+  await writeFile(path.join(directory, 'index.html'), '<h1>external site</h1>');
+  const external = await f.installer.launch({ directory, fullName });
+  assert.equal(external.kind, 'static');
+  assert.equal(external.managed, false);
+  assert.equal(external.canLaunch, true);
+  assert.notEqual(external.launcherPath, installed.launcherPath);
+  const helper = JSON.parse(await readFile(path.join(f.stateRoot, 'owner/launch/demo.json'), 'utf8'));
+  assert.equal(helper.directory, directory);
+  assert.equal(helper.launchOnly, true);
+  assert.equal(await readFile(path.join(f.stateRoot, 'owner/demo.json'), 'utf8'), record);
+  assert.equal((await f.describe()).ready, true);
+});
+
+test('missing or stale launchers can be bypassed without replacing the saved installation', async (t) => {
+  const f = await fixture(t, { name: 'demo', scripts: { start: 'node app.cjs' } });
+  await writeFile(path.join(f.directory, 'app.cjs'), "console.log('started demo')");
+  const old = createProjectInstaller({ stateRoot: f.stateRoot, launchersRoot: f.launchersRoot,
+    env: f.env, runtimeRoot: path.join(f.temp, 'old dashboard') });
+  const original = await old.install(f.input);
+  const recordPath = path.join(f.stateRoot, 'owner/demo.json');
+  const record = await readFile(recordPath, 'utf8');
+  const stale = await f.describe();
+  assert.equal(stale.managed, true);
+  assert.equal(stale.ready, false);
+  assert.equal(stale.canLaunch, true);
+  const rebuilt = await f.installer.launch(f.input);
+  assert.notEqual(rebuilt.launcherPath, original.launcherPath);
+  assert.match((await executeLauncher(rebuilt.launcherPath, { env: f.env })).stdout, /started demo/);
+  await rm(original.launcherPath);
+  await f.writeManifest({ name: 'demo', scripts: { dev: 'node app.cjs' } });
+  const updated = await f.installer.launch(f.input);
+  assert.equal(updated.script, 'dev');
+  assert.equal(updated.managed, true);
+  assert.equal(updated.ready, false);
+  assert.match((await executeLauncher(updated.launcherPath, { env: f.env })).stdout, /started demo/);
+  assert.equal(await readFile(recordPath, 'utf8'), record);
+  await writeFile(recordPath, 'invalid JSON');
+  const missing = await f.installer.launch(f.input);
+  assert.equal(missing.managed, false);
+  assert.equal(missing.canLaunch, true);
+  assert.equal(await readFile(recordPath, 'utf8'), 'invalid JSON');
 });
 
 test('locked npm projects use ci without rewriting the lock; start-only projects build before they become ready', async (t) => {
@@ -122,7 +205,8 @@ test('Electron source apps install and launch without running a Windows packagin
 test('a failed repair invalidates prior readiness and returns no subprocess secrets', async (t) => {
   const f = await fixture(t, { name: 'local-app', version: '1.0.0', scripts: { start: 'node app.cjs', postinstall: 'node setup.cjs' } });
   await writeFile(path.join(f.directory, 'setup.cjs'), "if (require('node:fs').existsSync(require('node:path').join(process.env.APP_TEST_ROOT, 'fail'))) { console.error('private-test-token'); process.exit(3); }");
-  assert.equal((await f.install()).ready, true);
+  const previous = await f.install();
+  assert.equal(previous.ready, true);
   await writeFile(path.join(f.temp, 'fail'), 'yes');
   await assert.rejects(f.install(), (error) => {
     assert.equal(error.statusCode, 502);
@@ -131,7 +215,11 @@ test('a failed repair invalidates prior readiness and returns no subprocess secr
     return true;
   });
   assert.equal((await f.describe()).ready, false);
-  await assert.rejects(f.installer.launch(f.input), { statusCode: 409 });
+  assert.equal((await f.describe()).managed, true);
+  await assert.rejects(executeLauncher(previous.launcherPath, { env: f.env }), /setup is incomplete/);
+  const attempted = await f.installer.launch(f.input);
+  assert.notEqual(attempted.launcherPath, previous.launcherPath);
+  assert.equal(attempted.ready, false);
 });
 
 test('build failures retain successful install output and report the build stage', async (t) => {
@@ -151,6 +239,7 @@ test('build failures retain successful install output and report the build stage
   assert.match(log, /build-failed-marker/);
   assert.doesNotMatch(log, /synthetic-value/);
   assert.equal((await f.describe()).ready, false);
+  assert.equal((await f.describe()).managed, false, 'a failed initial install is not a managed app');
 });
 
 test('manifest changes and removed dependencies require a fresh install', async (t) => {
@@ -445,6 +534,13 @@ test('Godot projects require a main scene in the application section', async (t)
   assert.equal(seen.kind, 'godot');
   assert.equal(seen.supported, true);
   assert.equal(seen.godotPath, godot);
+  await f.writeManifest({ scripts: { test: 'node --test' } });
+  const installer = createProjectInstaller({ stateRoot: f.stateRoot, launchersRoot: f.launchersRoot, env: { ...env, REPO_DASHBOARD_NO_OPEN: '1' } });
+  const launched = await installer.launch(f.input);
+  assert.equal(launched.kind, 'godot');
+  assert.equal(launched.managed, false);
+  assert.equal(launched.canLaunch, true);
+  assert.match((await executeLauncher(launched.launcherPath, { env: f.env })).stdout, /godot-stub/);
 });
 
 test('Godot projects without an installed editor report manual setup', async (t) => {
@@ -522,7 +618,9 @@ test('Godot installation imports resources, starts the game, and upgrades existi
   assert.equal(await readFile(launched, 'utf8'), afterMigration, 'prepared games do not import again on every launch');
   const customized = legacy + '\n# My custom changes\n';
   await writeFile(result.launcherPath, customized);
-  await assert.rejects(installer.launch(input), /setup changed/i);
+  const alternate = await installer.launch(input);
+  assert.notEqual(alternate.launcherPath, result.launcherPath, 'custom launcher is neither run nor overwritten');
+  assert.equal(await readFile(alternate.launcherPath, 'utf8'), currentLauncher);
   assert.equal(await readFile(result.launcherPath, 'utf8'), customized);
   await writeFile(godot, process.platform === 'win32' ? '@echo off\r\necho import-error\r\nexit /b 2\r\n' : '#!/bin/sh\necho import-error\nexit 2\n');
   await assert.rejects(installer.install(input), /could not import.*install\.log/);
@@ -615,12 +713,40 @@ test('repairLockfile sends Yarn 1.x and bun to Terminal', async (t) => {
   await assert.rejects(b.installer.repairLockfile(b.input), /Terminal/);
 });
 
-{
-  // The dashboard's own PORT must never reach user/app environments: app dev
-  // scripts honor an explicit $PORT, so a leaked 8787 would hijack every
-  // app's dev server onto the dashboard's port.
-  assert.deepEqual(withoutDashboardPort({ PORT: '8787', NODE_ENV: 'development' }), { NODE_ENV: 'development' });
+test('dashboard port and chat key stay out of child environments regardless of Windows variable casing', () => {
+  assert.deepEqual(withoutDashboardPort({ PORT: '8787', Port: '8790', OPENAI_API_KEY: 'dummy', OpenAI_API_Key: 'dummy', NODE_ENV: 'development' }), { NODE_ENV: 'development' });
   assert.deepEqual(withoutDashboardPort({ NODE_ENV: 'development' }), { NODE_ENV: 'development' });
   const realEnv = withoutDashboardPort();
   assert.ok(!('PORT' in realEnv), 'dashboard PORT must not leak into child environments');
-}
+});
+
+test('install and build subprocesses do not inherit the dashboard chat key', async (t) => {
+  const bin = await fakeManagerBin(t, 'npm', `
+    if (process.env.OPENAI_API_KEY || process.env.PORT) process.exit(1);
+    require('node:fs').appendFileSync('commands', process.argv.slice(2,4).join(' ') + '\\n');
+  `);
+  const env = { ...withPath(process.env, bin), OPENAI_API_KEY: 'fake', PORT: '8787' };
+  const f = await fixture(t, { name: 'demo', scripts: { start: 'node app.js', build: 'node build.js' } }, { env });
+  await f.install();
+  assert.match(await readFile(path.join(f.directory, 'commands'), 'utf8'), /^install .*\nrun build\n$/);
+});
+
+test('Windows launch strips dashboard variables before opening the app', async (t) => {
+  const f = await fixture(t);
+  const env = { ...process.env, OPENAI_API_KEY: 'dummy', PORT: '8787', ELECTRON_RUN_AS_NODE: '1' };
+  const launcher = path.join(f.temp, 'test-app.bat');
+  if (process.platform === 'win32') {
+    await writeFile(launcher, '@echo off\r\nif defined OPENAI_API_KEY exit /b 2\r\nif defined PORT exit /b 3\r\nif defined ELECTRON_RUN_AS_NODE exit /b 4\r\nexit /b 0\r\n');
+  } else {
+    // Observe the actual spawn options with a stub in place of PowerShell.
+    env.SystemRoot = path.join(f.temp, 'Windows');
+    const dir = path.join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'powershell.exe'), `#!${process.execPath}
+      const { OPENAI_API_KEY, PORT, ELECTRON_RUN_AS_NODE, REPO_DASHBOARD_LAUNCH_FILE } = process.env;
+      console.log(OPENAI_API_KEY || PORT || ELECTRON_RUN_AS_NODE || REPO_DASHBOARD_LAUNCH_FILE !== 'test-app.bat' ? '1' : '0');
+    `, { mode: 0o700 });
+  }
+  assert.equal(await openWindowsLauncher(launcher, env, { hidden: true }), 'finished');
+  assert.equal(env.OPENAI_API_KEY, 'dummy');
+});

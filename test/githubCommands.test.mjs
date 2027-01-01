@@ -133,6 +133,39 @@ test('executeDashboardCommand summarizes failing repositories from dashboard dat
   assert.doesNotMatch(result.text, /scomofo\/docs/);
 });
 
+test('issue chat reads beyond a full page of pull requests', async () => {
+  const calls = [];
+  const result = await executeDashboardCommand({
+    command: parseFallbackCommand('show open issues'),
+    repos,
+    githubToken: 'test-token',
+    requestGithub: async (path) => {
+      calls.push(path);
+      if (path.endsWith('&page=2')) return [{ number: 3, title: 'Older issue', html_url: 'https://github.com/scomofo/api-service/issues/3' }];
+      return Array.from({ length: 10 }, (_, number) => ({ number, title: 'Newer PR', pull_request: {} }));
+    }
+  });
+  assert.equal(calls.length, 2);
+  assert.match(result.text, /#3 Older issue/);
+  assert.doesNotMatch(result.text, /Newer PR|No open issues/);
+});
+
+test('issue chat discloses a bounded search instead of claiming there are no issues', async () => {
+  let calls = 0;
+  const result = await executeDashboardCommand({
+    command: parseFallbackCommand('show open issues'),
+    repos,
+    githubToken: 'test-token',
+    requestGithub: async () => {
+      calls++;
+      return Array.from({ length: 10 }, () => ({ pull_request: {} }));
+    }
+  });
+  assert.equal(calls, 10);
+  assert.match(result.text, /incomplete/);
+  assert.doesNotMatch(result.text, /No open issues/);
+});
+
 test('executeDashboardCommand fetches open pull requests for a repository', async () => {
   const calls = [];
   const result = await executeDashboardCommand({

@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createLocalRepoManager } from './src/localRepos.mjs';
+import { createAppLibrary } from './src/appLibrary.mjs';
 
 import {
   buildPromptContext,
@@ -17,7 +18,10 @@ const port = Number(process.env.PORT || 8787);
 const openaiApiKey = process.env.OPENAI_API_KEY || '';
 const openaiModel = process.env.OPENAI_MODEL || 'gpt-5.4-mini';
 
-export function createDashboardServer({ localManager = createLocalRepoManager() } = {}) {
+export function createDashboardServer({
+  localManager = createLocalRepoManager(),
+  appLibrary = createAppLibrary({ repoRoot: localManager.root })
+} = {}) {
   const csrfToken = randomBytes(32).toString('hex');
   const server = http.createServer(async (request, response) => {
     try {
@@ -32,7 +36,13 @@ export function createDashboardServer({ localManager = createLocalRepoManager() 
         requireSessionToken(request, csrfToken);
         const body = await readJson(request);
         if (request.url === '/api/local/status') {
-          sendJson(response, 200, await localManager.status(body.repos));
+          const status = await localManager.status(body.repos);
+          // A broken link file must not disable the Git manager.
+          const repos = await appLibrary.attach(status.repos).catch(() => null);
+          sendJson(response, 200, repos ? { ...status, repos } : status);
+        } else if (request.url === '/api/local/apps') {
+          const { action, fullName, id } = body;
+          sendJson(response, 200, await appLibrary.request({ action, fullName, id }));
         } else if (request.url === '/api/local/action') {
           // Only these fields cross into Git; browser credentials are never forwarded.
           sendJson(response, 200, await localManager.runAction({ fullName: body.fullName, action: body.action }));
@@ -65,7 +75,7 @@ export function createDashboardServer({ localManager = createLocalRepoManager() 
       if (request.method === 'GET' && request.url === '/api/health') {
         sendJson(response, 200, {
           ok: true, app: 'repo-dashboard', localRepos: true, projectInstall: true, csrfToken,
-          platform: process.platform, pid: process.pid, runtime: root,
+          platform: process.platform, appLibrary: appLibrary.supported, pid: process.pid, runtime: root,
           openai: Boolean(openaiApiKey), model: openaiApiKey ? openaiModel : ''
         });
         return;

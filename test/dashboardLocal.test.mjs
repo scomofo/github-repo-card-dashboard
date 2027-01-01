@@ -237,7 +237,8 @@ test('double-click installs once across duplicate cards, while background clicks
   assert.equal(await first, true);
   assert.match(api.renderLocalRepo('scott/music'), /App ready/);
   assert.match(api.renderLocalRepo('scott/music'), /data-local-action="launch"/);
-  assert.equal(api.localPrimaryAction(ready), 'update-app');
+  assert.equal(api.localPrimaryAction(ready), 'launch');
+  assert.match(api.renderLocalRepo('scott/music'), /data-local-action="update-app"/);
   assert.equal(api.handleCardDoubleClick(cardEvent('scott/music', { interactive: true })), false);
   assert.equal(actions.length, 1);
 });
@@ -281,7 +282,7 @@ test('project icons without a ready app are not launch buttons', () => {
   assert.ok(!html.includes('data-local-action'), 'icon must not launch an unready app');
 });
 
-test('double-click updates a ready app and refreshes its dependency installation', async () => {
+test('double-click launches the installed copy even when behind, and Update app remains explicit', async () => {
   const actions = [];
   const ready = checkout('scott/music', 'behind', { project: { kind: 'node', supported: true, ready: true } });
   const api = harness(async (url, options) => {
@@ -293,7 +294,9 @@ test('double-click updates a ready app and refreshes its dependency installation
   });
   api.setRepos([ready]);
   assert.equal(await api.handleCardDoubleClick(cardEvent('scott/music')), true);
-  assert.deepEqual(actions, ['update-app']);
+  assert.deepEqual(actions, ['launch']);
+  assert.equal(await api.runLocalAction('scott/music', 'update-app'), true);
+  assert.deepEqual(actions, ['launch', 'update-app']);
 });
 
 test('a failed dependency installation leaves source downloaded and permits retry without claiming app readiness', async () => {
@@ -527,4 +530,78 @@ test('large account scans batch requests and retain status for every repository'
   assert.equal(statuses.length, 101);
   assert.equal(api.state.local.repos.size, 101);
   assert.equal(api.state.local.root, '/Users/scott/Repos');
+});
+
+test('launching an existing project ignores install metadata and update eligibility, not origin verification', async () => {
+  const sent = [];
+  const api = harness(async (url, { body }) => {
+    sent.push([url, JSON.parse(body).action]);
+    return response({ message: 'Launching this copy.' });
+  });
+  const project = { kind: 'node', supported: true, ready: false, managed: false, canLaunch: true };
+  for (const state of ['ready', 'dirty', 'blocked', 'diverged', 'behind', 'ahead']) {
+    const local = checkout('team/app', state, { verified: true, project });
+    api.setRepos([local]);
+    assert.equal(api.localPrimaryAction(local), 'launch');
+    assert.match(api.renderLocalRepo(local.fullName), /data-local-action="launch"[^>]*aria-label="Launch app/);
+    assert.equal(await api.handleCardDoubleClick(cardEvent(local.fullName)), true);
+  }
+  assert.deepEqual(sent, Array.from({ length: 6 }, () => ['/api/local/action', 'launch']));
+  api.setRepos([checkout('team/app', 'blocked', { verified: false, project })]);
+  assert.equal(await api.runLocalAction('team/app', 'launch'), false);
+});
+
+test('a linked app takes launch priority without Git, and a verified checkout remains independently launchable', async () => {
+  const sent = [];
+  const link = { id: 'local-id', name: 'My <App>', target: '/Applications/My <App>.app' };
+  const api = harness(async (url, { body }) => {
+    const payload = JSON.parse(body);
+    sent.push([url, payload]);
+    return response({ message: 'Done', fullName: payload.fullName, linkedApp: payload.action === 'unlink' ? null : link });
+  });
+  api.state.server.appLibrary = true;
+  api.els.localLibrary.classList.add('hidden');
+  api.state.local.gitAvailable = false;
+  const local = checkout('team/app', 'not-installed');
+  api.setRepos([local]);
+  assert.equal(await api.runLocalAction(local.fullName, 'link-app'), true);
+  const detail = api.renderLocalRepo(local.fullName, true);
+  assert.ok(detail.includes('My &lt;App&gt;'));
+  assert.ok(!detail.includes('<App>'));
+  assert.match(detail, /data-local-action="launch-linked"[^>]*aria-label="Launch app/);
+  assert.equal(await api.handleCardDoubleClick(cardEvent(local.fullName)), true);
+  assert.deepEqual(sent[1], ['/api/local/apps', { fullName: local.fullName, action: 'launch-linked', id: 'local-id' }]);
+  api.state.local.gitAvailable = true;
+  api.setRepos([checkout(local.fullName, 'ready', { linkedApp: link, project: { ready: true, managed: true, supported: true } })]);
+  assert.match(api.renderLocalRepo(local.fullName), /Launch checkout/);
+  assert.equal(await api.runLocalAction(local.fullName, 'unlink'), true);
+  assert.equal(api.localPrimaryAction(api.state.local.repos.get(local.fullName)), 'launch');
+});
+
+test('bulk and stash retry keep external checkouts source-only, count failed stashes, and retry only successes', async () => {
+  const manual = { kind: 'node', ready: false, canLaunch: true, supported: true, managed: false };
+  const rows = [checkout('team/manual', 'ready', { project: manual }), checkout('team/broken', 'ready', { project: { ...manual, managed: true } }),
+    checkout('team/ok', 'dirty', { project: manual }), checkout('team/fails', 'dirty', { project: manual })];
+  const sent = [];
+  const api = harness(async (url, { body }) => {
+    const { action, fullName, repos } = JSON.parse(body);
+    if (url.endsWith('/status')) return response({ gitAvailable: true, repos: rows.filter(row => repos.includes(row.fullName)) });
+    sent.push([action, fullName]);
+    const row = rows.find(item => item.fullName === fullName);
+    if (action === 'stash') {
+      // Simulate a competing local change that also makes the failed row
+      // eligible during the following status check.
+      row.state = 'ready';
+      row.dirty = false;
+      if (fullName === 'team/fails') return response({ error: 'Stash failed' }, 409);
+    }
+    return response({ message: 'OK', repo: row });
+  });
+  api.setRepos(rows);
+  assert.equal(await api.runLocalAction('team/manual', 'update-app'), false);
+  await api.updateInstalledRepos();
+  await api.stashDirtyAndUpdate(['team/ok', 'team/fails']);
+  assert.deepEqual(sent, [['update', 'team/manual'], ['update-app', 'team/broken'],
+    ['stash', 'team/ok'], ['stash', 'team/fails'], ['update', 'team/ok']]);
+  assert.match(api.els.localProgress.textContent, /1 stashed, 1 updated, 1 failed, 0 skipped/);
 });

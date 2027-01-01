@@ -37,7 +37,8 @@ async function fixture(t, { supported = true } = {}) {
     await git(seed, 'push', '-u', 'origin', 'main');
   }
   await publish();
-  const installer = createProjectInstaller({ stateRoot: path.join(temp, 'state'), launchersRoot: path.join(temp, 'launchers') });
+  const installer = createProjectInstaller({ stateRoot: path.join(temp, 'state'), launchersRoot: path.join(temp, 'launchers'),
+    env: { ...process.env, REPO_DASHBOARD_NO_OPEN: '1' } });
   const options = { root, cacheTtlMs: 0, remoteUrlForTests: () => remote, projectInstaller: installer, diagnosticsRoot: path.join(temp, 'diagnostics') };
   const manager = createLocalRepoManager(options);
   const directory = path.join(root, 'owner', 'local-app');
@@ -52,10 +53,44 @@ writeFileSync('node_modules/setup-marker', ${JSON.stringify(marker)});
 `);
 }
 
+test('a source-only checkout requires explicit installation before update-app can fetch or run setup', async (t) => {
+  const f = await fixture(t);
+  const { repo } = await f.manager.runAction({ fullName, action: 'clone' });
+  assert.equal(repo.project.supported, true);
+  assert.equal(repo.project.managed, false);
+  const launch = await f.manager.runAction({ fullName, action: 'launch' });
+  assert.equal(launch.repo.project.canLaunch, true);
+  assert.equal(launch.repo.project.managed, false, 'creating a launch-only shortcut is not an installation');
+  assert.equal(launch.repo.project.ready, false);
+  assert.equal(launch.repo.dirty, false);
+  const original = await git(f.directory, 'rev-parse', 'HEAD');
+  await writeSetup(f.seed, 'new');
+  await f.publish();
+  await assert.rejects(f.manager.runAction({ fullName, action: 'update-app' }), /Install locally/);
+  assert.equal(await git(f.directory, 'rev-parse', 'origin/main'), original, 'the guard runs before fetching');
+  const source = await f.manager.runAction({ fullName, action: 'update' });
+  assert.equal(await git(f.directory, 'rev-parse', 'HEAD'), await git(f.seed, 'rev-parse', 'HEAD'));
+  assert.equal(source.repo.project.managed, false);
+  await assert.rejects(f.manager.runAction({ fullName, action: 'update-app' }), /Install locally/);
+  await assert.rejects(stat(path.join(f.directory, 'node_modules/setup-marker')), { code: 'ENOENT' });
+  const installed = await f.manager.runAction({ fullName, action: 'install' });
+  assert.equal(installed.repo.project.managed, true);
+  assert.equal(await readFile(path.join(f.directory, 'node_modules/setup-marker'), 'utf8'), 'new');
+  f.manifest.version = '1.1.0';
+  await writeFile(path.join(f.seed, 'package.json'), JSON.stringify(f.manifest));
+  await f.publish();
+  const stale = await f.manager.runAction({ fullName, action: 'update' });
+  assert.equal(stale.repo.project.ready, false);
+  assert.equal(stale.repo.project.managed, true, 'an upstream manifest change retains the installation choice');
+  const refreshed = await f.manager.runAction({ fullName, action: 'update-app' });
+  assert.equal(refreshed.repo.project.ready, true);
+});
+
 test('Install locally downloads source, installs dependencies, and creates a launcher without dirtying Git', async (t) => {
   const f = await fixture(t);
   const result = await f.manager.runAction({ fullName, action: 'install' });
   assert.equal(result.repo.installed, true);
+  assert.equal(result.repo.project.managed, true);
   assert.equal(result.repo.project.ready, true);
   assert.equal(await readFile(path.join(f.directory, 'node_modules/setup-marker'), 'utf8'), 'first');
   if (process.platform !== 'win32') assert.ok((await stat(result.repo.project.launcherPath)).mode & 0o111);
