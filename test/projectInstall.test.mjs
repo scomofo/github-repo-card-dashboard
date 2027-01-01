@@ -420,7 +420,9 @@ test('closing the launcher Terminal forwards SIGHUP to the running app', { skip:
   const exited = new Promise((resolve, reject) => { launcher.once('close', resolve); launcher.once('error', reject); });
   let appPid;
   t.after(() => { launcher.kill('SIGKILL'); if (appPid) { try { process.kill(appPid, 'SIGKILL'); } catch { /* Already stopped. */ } } });
-  const deadline = Date.now() + 5000;
+  // Allow npm to start on a busy runner. The actual SIGHUP response below
+  // is measured separately once the app has installed its signal handler.
+  const deadline = Date.now() + 20000;
   while (Date.now() < deadline && !appPid) {
     appPid = Number(await readFile(startedPath, 'utf8').catch(() => ''));
     if (!appPid) await delay(25);
@@ -437,10 +439,17 @@ test('setup timeouts stop lifecycle descendants and leave the app unready', { sk
   await mkdir(bin);
   const marker = path.join(f.temp, 'survived');
   const pidFile = path.join(f.temp, 'installer-pid');
-  const childCode = `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'bad'), 1000)`;
-  await writeFile(path.join(bin, 'npm'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(childCode)}], {stdio: 'ignore'}); setTimeout(() => {}, 5000);\n`);
+  // Record the PID and start the descendant before the 250 ms timeout,
+  // without making the test depend on the startup time of two Node runtimes.
+  await writeFile(path.join(bin, 'npm'), `#!/bin/sh
+printf '%s' "$$" > "$INSTALLER_PID_FILE"
+(sleep 1 && printf 'bad' > "$DESCENDANT_MARKER") </dev/null >/dev/null 2>&1 &
+wait
+`);
   await chmod(path.join(bin, 'npm'), 0o700);
-  const installer = createProjectInstaller({ stateRoot: f.stateRoot, launchersRoot: f.launchersRoot, env: { ...f.env, PATH: `${bin}${path.delimiter}${f.env.PATH}` }, timeoutMs: 250 });
+  const installer = createProjectInstaller({ stateRoot: f.stateRoot, launchersRoot: f.launchersRoot,
+    env: { ...f.env, PATH: `${bin}${path.delimiter}${f.env.PATH}`, INSTALLER_PID_FILE: pidFile, DESCENDANT_MARKER: marker },
+    timeoutMs: 250 });
   await assert.rejects(installer.install(f.input), { statusCode: 504 });
   const installerPid = Number(await readFile(pidFile, 'utf8'));
   assert.throws(() => process.kill(installerPid, 0), { code: 'ESRCH' }, 'the direct installer has exited before its repository lock is released');

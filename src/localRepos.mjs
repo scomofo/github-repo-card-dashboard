@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { createProjectInstaller, ProjectInstallError, withoutDashboardPort } from './projectInstall.mjs';
 import { writeDiagnosticLog } from './diagnostics.mjs';
@@ -20,6 +20,47 @@ const ICON_CANDIDATES = [
 ];
 const ICON_CONTENT_TYPES = { '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 const ICON_MAX_BYTES = 512 * 1024;
+const DEPENDENCY_FILES = new Set([
+  'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
+  'bun.lock', 'bun.lockb', 'deno.json', 'deno.lock', 'requirements.txt', 'pyproject.toml', 'poetry.lock', 'uv.lock',
+  'Pipfile', 'Pipfile.lock', 'Cargo.toml', 'Cargo.lock', 'Gemfile', 'Gemfile.lock', 'go.mod', 'go.sum', 'composer.json',
+  'composer.lock', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'Package.swift', 'Package.resolved'
+]);
+
+// Specs can include private registry URLs, credentials, and local file paths.
+// Only disclose ordinary numeric version ranges. Null means absent.
+function displayVersion(value) {
+  if (value === undefined) return null;
+  return typeof value === 'string' && value.length <= 80 && /^[0-9.*xXv~^<>=| -]+$/.test(value) ? value : 'hidden';
+}
+
+async function dependencySummary(files, readManifest) {
+  const dependencies = files.filter(file => DEPENDENCY_FILES.has(path.posix.basename(file.path)));
+  const manifests = dependencies.filter(file => path.posix.basename(file.path) === 'package.json');
+  const changes = [];
+  let incomplete = manifests.length > 12;
+  for (const file of manifests.slice(0, 12)) {
+    try {
+      const [before, after] = await readManifest(file);
+      for (const section of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+        const old = before[section] || {};
+        const next = after[section] || {};
+        for (const name of new Set([...Object.keys(old), ...Object.keys(next)])) {
+          const from = Object.hasOwn(old, name) ? old[name] : undefined;
+          const to = Object.hasOwn(next, name) ? next[name] : undefined;
+          if (from === to) continue;
+          if (changes.length >= 100 || name.length > 214 || !/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name)) {
+            incomplete = true;
+            continue;
+          }
+          changes.push({ file: file.path, section, name, from: displayVersion(from), to: displayVersion(to) });
+        }
+      }
+    } catch { incomplete = true; } // Invalid or oversized manifest. Keep the Git preview usable.
+  }
+  return { dependencies: dependencies.slice(0, 100).map(file => file.path), dependencyChanges: changes,
+    dependencyChangesIncomplete: incomplete || dependencies.length > 100 };
+}
 
 function execBounded(file, args, options) {
   return new Promise((resolve, reject) => {
@@ -253,10 +294,10 @@ export function createLocalRepoManager({
     '-c', 'protocol.ext.allow=never', '-c', `protocol.file.allow=${remoteUrlForTests ? 'always' : 'never'}`,
   ];
 
-  async function git(args, cwd, { allowedFailure = false } = {}) {
+  async function git(args, cwd, { allowedFailure = false, timeout = timeoutMs } = {}) {
     try {
       const result = await execBounded('git', [...gitOptions, ...args], {
-        cwd, env, timeout: timeoutMs, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true,
+        cwd, env, timeout, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true,
       });
       return result.stdout.trim();
     } catch (error) {
@@ -287,7 +328,7 @@ export function createLocalRepoManager({
     return existingDirectory(repoPath(fullName));
   }
 
-  async function verifyRepository(fullName) {
+  async function verifiedCheckout(fullName) {
     const directory = repoPath(fullName);
     if (!await locationExists(fullName)) throw new LocalRepoError('Install this repository first.', 404);
     if (!await existingDirectory(path.join(directory, '.git'))) {
@@ -307,7 +348,11 @@ export function createLocalRepoManager({
     if (!matches(configured) || !matches(resolved)) {
       throw new LocalRepoError('The folder’s origin does not match this GitHub repository. Correct its origin in Terminal before updating.');
     }
-    return directory;
+    return { directory, remote: resolved };
+  }
+
+  async function verifyRepository(fullName) {
+    return (await verifiedCheckout(fullName)).directory;
   }
 
   /** Project's own app icon: the first favicon/logo candidate that is a real,
@@ -379,9 +424,13 @@ export function createLocalRepoManager({
     return { tracking, remoteRef: merge };
   }
 
-  async function status(fullNames) {
+  function uniqueNames(fullNames) {
     if (!Array.isArray(fullNames) || fullNames.length > 1000) throw new LocalRepoError('Provide up to 1,000 GitHub repository names.', 400);
-    const names = [...new Set(fullNames)];
+    return [...new Set(fullNames)];
+  }
+
+  async function status(fullNames) {
+    const names = uniqueNames(fullNames);
     const available = await gitAvailable();
     const repos = new Array(names.length);
     // Entries for repositories that are no longer requested would otherwise
@@ -413,6 +462,104 @@ export function createLocalRepoManager({
       }
     }));
     return { root: repoRoot, gitAvailable: available, repos };
+  }
+
+  async function previewDetails(run, localSha, remoteSha, behind, diverged) {
+    // On divergence, show only the upstream side, never the inverse of local edits.
+    const base = diverged ? await run(['merge-base', localSha, remoteSha], { allowedFailure: true }) : localSha;
+    if (!base) return { message: 'The branches have unrelated histories. Resolve them manually before updating.' };
+    const history = await run(['log', '--no-show-signature', '--no-decorate', '-z', '-n', '30',
+      '--format=%H%x00%s', `${localSha}..${remoteSha}`, '--']);
+    const commits = [];
+    const parts = history.split('\0');
+    for (let i = 0; i + 1 < parts.length; i += 2) commits.push({ sha: parts[i], subject: parts[i + 1].slice(0, 240) });
+    const diff = await run(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-status', '-z', base, remoteSha, '--']);
+    const names = diff.split('\0');
+    const files = [];
+    for (let i = 0; i + 1 < names.length; i += 2) files.push({ status: names[i], path: names[i + 1] });
+    const summary = await dependencySummary(files, async file => {
+      const read = async sha => JSON.parse(await run(['cat-file', 'blob', `${sha}:${file.path}`]));
+      return [file.status === 'A' ? {} : await read(base), file.status === 'D' ? {} : await read(remoteSha)];
+    });
+    return { commits, commitCount: behind, files: files.slice(0, 100), fileCount: files.length,
+      truncated: behind > commits.length || files.length > 100, ...summary };
+  }
+
+  async function compareUpdate(fullName, preview) {
+    validateFullName(fullName);
+    const { directory, remote } = await verifiedCheckout(fullName);
+    const head = await git(['symbolic-ref', '--quiet', 'HEAD'], directory, { allowedFailure: true });
+    if (!head?.startsWith('refs/heads/')) throw new LocalRepoError('Detached HEAD. Select a branch before checking for updates.');
+    const branch = head.slice('refs/heads/'.length);
+    const { remoteRef } = await upstream(directory, branch);
+    const localSha = await git(['rev-parse', '--verify', head], directory);
+
+    // Run network commands outside the checkout, without its local Git
+    // configuration. Only this disposable bare repository can receive a fetch.
+    const temp = await mkdtemp(path.join(tmpdir(), 'repo-dashboard-preview-'));
+    const run = (args, options) => git(args, temp, options);
+    try {
+      await run(['init', '--bare', '--template=', `--object-format=${localSha.length === 64 ? 'sha256' : 'sha1'}`]);
+      if (await run(['ls-remote', '--get-url', remote]) !== remote) {
+        throw new LocalRepoError('Git rewrites the verified origin. Check your Git configuration before previewing updates.');
+      }
+      const refs = await run(['ls-remote', '--refs', '--upload-pack=git-upload-pack', remote, remoteRef],
+        { timeout: Math.min(20_000, timeoutMs) });
+      const remoteSha = refs.split('\n').find(line => line.endsWith(`\t${remoteRef}`))?.split('\t')[0];
+      if (!remoteSha || remoteSha.length !== localSha.length || !/^[0-9a-f]+$/.test(remoteSha)) {
+        throw new LocalRepoError('The tracked branch was not found on origin. Check its upstream before updating.');
+      }
+      const result = { fullName, branch, localSha, remoteSha };
+      if (localSha === remoteSha) return { ...result, status: 'current', message: 'Up to date with origin.', ahead: 0, behind: 0, diverged: false };
+
+      // Borrow local objects read-only. Never write tracking refs, FETCH_HEAD,
+      // the index or downloaded objects into the user's repository.
+      const objects = path.join(directory, '.git', 'objects');
+      if (/[\r\n]/.test(objects) || !await existingDirectory(objects)) throw new LocalRepoError('Cannot read the local Git object store.');
+      await writeFile(path.join(temp, 'objects', 'info', 'alternates'), objects.split(path.sep).join('/') + '\n');
+      const known = await run(['rev-parse', '--verify', '--quiet', `${remoteSha}^{commit}`], { allowedFailure: true });
+      if (!known) {
+        if (!preview) return { ...result, status: 'available', message: 'Origin changed. Preview to check incoming commits and branch history.' };
+        await run(['fetch', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance', '--upload-pack=git-upload-pack',
+          `--negotiation-tip=${localSha}`, remote, remoteRef]);
+        if (await run(['rev-parse', '--verify', 'FETCH_HEAD']) !== remoteSha) {
+          throw new LocalRepoError('The remote branch changed during the preview. Check again.');
+        }
+      }
+      const counts = await run(['rev-list', '--left-right', '--count', `${localSha}...${remoteSha}`]);
+      const [ahead, behind] = counts.split(/\s+/).map(Number);
+      const diverged = ahead > 0 && behind > 0;
+      const details = preview && behind ? await previewDetails(run, localSha, remoteSha, behind, diverged) : {};
+      const message = diverged ? 'Local and remote histories have diverged. Resolve them manually before updating.'
+        : behind ? `${behind} incoming commit${behind === 1 ? '' : 's'} on origin.`
+        : 'No incoming commits. The local branch is ahead of origin.';
+      return { ...result, status: diverged ? 'blocked' : behind ? 'available' : 'current', message, ahead, behind, diverged, ...details };
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  }
+
+  async function checkOne(fullName, preview = false) {
+    try { return await compareUpdate(fullName, preview); }
+    catch (error) {
+      const safe = error instanceof LocalRepoError;
+      return { fullName: typeof fullName === 'string' ? fullName : null, status: safe && !error.cause ? 'blocked' : 'unknown',
+        message: safe ? error.message : 'Could not compare this checkout with origin. Try again later.' };
+    }
+  }
+
+  async function checkUpdates(fullNames) {
+    const names = uniqueNames(fullNames);
+    const repos = [];
+    for (let i = 0; i < names.length; i += 4) {
+      repos.push(...await Promise.all(names.slice(i, i + 4).map(name => checkOne(name))));
+    }
+    return { repos };
+  }
+
+  async function previewUpdate(fullName) {
+    validateFullName(fullName);
+    return { commits: [], files: [], dependencies: [], dependencyChanges: [], ...await checkOne(fullName, true) };
   }
 
   async function cloneRepository(fullName) {
@@ -495,7 +642,7 @@ export function createLocalRepoManager({
     return projectInstaller.install({ directory, fullName });
   }
 
-  async function runAction({ fullName, action } = {}) {
+  async function runAction({ fullName, action, profile } = {}) {
     validateFullName(fullName);
     if (!ACTIONS.has(action)) throw new LocalRepoError('Choose install, update app, launch, download source, update source, stash, repair lockfile, Finder, or Terminal.', 400);
     const key = fullName.toLowerCase();
@@ -525,7 +672,7 @@ export function createLocalRepoManager({
       } else if (action === 'launch') {
         await verifyRepository(fullName);
         stage = 'launch';
-        const result = await projectInstaller.launch({ directory, fullName });
+        const result = await projectInstaller.launch({ directory, fullName, profile });
         message = result.message || `Opened the launcher for ${fullName}.`;
       } else if (action === 'clone') {
         message = await cloneRepository(fullName);
@@ -599,5 +746,5 @@ export function createLocalRepoManager({
     return { bytes, contentType: ICON_CONTENT_TYPES[path.extname(candidate)] };
   }
 
-  return { root: repoRoot, status, runAction, readLog, readIcon };
+  return { root: repoRoot, status, checkUpdates, previewUpdate, runAction, readLog, readIcon };
 }

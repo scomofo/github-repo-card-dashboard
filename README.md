@@ -42,6 +42,45 @@ Launching starts the current copy without a Git update, dependency installation 
 
 **My apps** includes dashboard installations, local checkouts you have launched from a card, and apps or folders you linked explicitly. Links are saved in `linked-apps.json` under the Repo Dashboard Projects folder. Disconnecting GitHub leaves local installations and links available to this computer’s user. Linked folders are used only for launching. Repository updates always operate on verified checkouts under the configured Git root.
 
+## Organize My apps
+
+Choose **My apps** and select **Open here on startup** to start in the library. Choose **Repositories** to return to GitHub. Use the star to mark favorites and the sort menu to switch between favorites, recent launches, name and custom order. The arrows move apps in custom order when the search box is empty. These preferences are local to the current browser and dashboard address.
+
+**Find installed apps** searches common locations for names matching your repositories. This also runs automatically after the local repository scan. Review the suggested path and choose **Link** to accept it. Discovery does not launch a match. It leaves ambiguous repository names for manual linking.
+
+- macOS checks the system and user Applications folders, plus projects in `~/Developer` and `~/Projects`.
+- Windows checks Desktop, the Start menus, local Programs, Program Files and projects in Developer, Projects and Documents/GitHub.
+- Searches are bounded to keep them quick. Suggestions expire after ten minutes. Choose **Scan again** to refresh them. Use the native picker if an app is missing.
+
+### Launch profiles and process controls
+
+Use the profile menu on the card or in **My apps** to save a default. Choose **Profiles** to rename available choices. The selection also applies to icon launches, double-clicks and restarts. A linked desktop app and its repository checkout have separate launch buttons.
+
+| Profile | Behavior |
+| --- | --- |
+| Automatic | Uses the project's detected default. |
+| Development or Start | Runs the existing `dev` or `start` script in development mode. |
+| Production | Runs the existing `start` script with `NODE_ENV=production`. Build the project first if required. |
+| Play game or Game editor | Plays the Godot main scene or opens the editor. A project without a main scene can still open in the editor. |
+
+The dashboard shows **Starting**, **Running**, **Stopped** and **Failed** for project processes it starts. **Open** reopens an advertised local website. **Restart** stops the current process and launches the project again using the selected profile. **Stop** ends the managed process tree. Closing the browser leaves the local service running. Shutting down the service also stops managed projects. Save work in editors before stopping or restarting them.
+
+The operating system handles linked native applications, shortcuts and external launchers. The dashboard can open those apps but cannot verify whether they are running or stop them. A process that detaches from its launcher can also outlive the dashboard's tracking.
+
+### Check and preview updates
+
+**Check for updates** reads the tracked branch from origin using Git's credentials. Enable automatic checks every 15, 30 or 60 minutes in **Settings & backup**. They are off by default and run while the dashboard is open. A changed remote head may require a preview to determine whether the branches diverged.
+
+**Preview update** compares the remote and local revisions in a disposable Git repository. It leaves your checkout, index and refs unchanged. Review up to 30 incoming commits, 100 changed files, dependency manifests and lockfiles. For `package.json`, the preview also compares package names and safe version ranges, with limits of 12 manifests and 100 changes. It hides nonstandard version strings that could contain private URLs. Previews and background checks never run setup.
+
+**Update installed** shows a review list before starting the batch. Choose **Preview** next to a repository for details. Git checks eligibility again during the actual update. The remote branch may change after previewing.
+
+### Back up and restore
+
+Choose **Settings & backup → Export backup** to download a JSON file with the signed-in account's pins, display preferences, library settings, recent apps, favorites, order, profile labels and selections. With the local library connected, it includes signed app links. Keep this file private because it contains repository names and local paths. It excludes account tokens, server keys, logs, chat and repository caches.
+
+Choose **Restore backup…** and review the summary before restoring. Preferences are replaced, pins are merged for their original account and existing links are kept. A private key in the dashboard's local project state authenticates exported links. When restoring on another computer or after losing that key, use the native picker to link the apps again. Restoring settings does not install, launch or copy the apps themselves.
+
 ## Install and update your repositories
 
 1. Connect GitHub in the dashboard to load your repository cards.
@@ -66,7 +105,7 @@ For Node.js apps, setup selects the project's package manager from its declarati
 
 For Godot 4 games, **Install locally** imports project resources and **Launch app** plays the configured main scene. If a project has no main scene, open it in the editor and choose one under **Project Settings → Application → Run → Main Scene**. The dashboard checks `PATH`, standard macOS app locations, and previously used portable Windows releases in Downloads. To select a specific engine, set `REPO_DASHBOARD_GODOT` to its full executable path before starting the dashboard. Older dashboard-generated Godot editor launchers upgrade on the next **Launch app**. Python projects show manual setup guidance.
 
-Launch feedback appears on the repository card. On Windows, the dashboard watches for an early exit and shows the exit code if startup fails. Open **Details** for the launcher path and run that file from Command Prompt to read the app's output.
+Launch failures appear on the repository card and in **My apps**. The dashboard recognizes common problems such as a busy port, missing dependencies and incompatible Node.js versions. It shows a short explanation and exit code where available. Open **Details** for the launcher path to inspect the full output in a terminal.
 
 Static sites run through a local server. A build-free site can also have a `package.json` used only for tests, linting, or formatting; those development dependencies are not installed for its browser launcher. Projects needing compilation, runtime packages, or custom setup still require a supported launch script. Unsupported projects keep their downloaded code and show a manual-setup message instead of being marked ready to launch.
 
@@ -197,7 +236,7 @@ This is a personal local tool. If you choose to remember the token, the token an
 
 Do not publish a copy of this app with your token inside it. Use `Forget token` to clear the token from your browser. The OpenAI API key is read by the local server from your environment and is not stored by the app. No OpenAI key is needed for the dashboard's local install/update/launch controls or built-in read-only chat commands; individual projects may have their own requirements.
 
-The server binds to `127.0.0.1`. Local actions require the dashboard's same-origin session protection. Git operations reject unexpected origins and paths outside the configured root. Only the native picker supplies external app and folder paths. The dashboard removes its `OPENAI_API_KEY` and `PORT` from the environment it passes to project commands. Only launch code you trust. Do not expose the local server through a public proxy or share a browser profile containing your token.
+The server binds to `127.0.0.1`. Local actions require the dashboard's same-origin session protection. Git operations reject unexpected origins and paths outside the configured root. External app and folder paths come from the native picker, confirmed local discovery or verified link backups. The dashboard removes its `OPENAI_API_KEY` and `PORT` from the environment it passes to project commands. Only launch code you trust. Do not expose the local server through a public proxy or share a browser profile containing your token.
 
 ## Limits
 

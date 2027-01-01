@@ -605,3 +605,23 @@ test('bulk and stash retry keep external checkouts source-only, count failed sta
     ['stash', 'team/ok'], ['stash', 'team/fails'], ['update', 'team/ok']]);
   assert.match(api.els.localProgress.textContent, /1 stashed, 1 updated, 1 failed, 0 skipped/);
 });
+
+test('batch confirmation never adds new checkouts or escalates reviewed source updates to setup', async () => {
+  const statuses = [
+    checkout('team/changing', 'ready', { project: { supported: true, managed: true } }),
+    checkout('team/unlisted'), checkout('team/reviewed')
+  ];
+  const actions = [];
+  const api = harness(async (endpoint, options) => {
+    const body = JSON.parse(options.body);
+    if (endpoint.endsWith('/status')) return response({
+      repos: statuses.filter(repo => body.repos.includes(repo.fullName)), gitAvailable: true
+    });
+    actions.push(body);
+    return response({ message: 'Updated' });
+  });
+  api.setRepos(statuses);
+  await api.updateInstalledRepos(new Map([['team/changing', 'update'], ['team/reviewed', 'update']]));
+  assert.deepEqual(actions, [{ fullName: 'team/reviewed', action: 'update' }]);
+  assert.match(api.els.localProgress.textContent, /2 skipped/);
+});

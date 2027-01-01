@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createLocalRepoManager } from './src/localRepos.mjs';
+import { createProcessManager } from './src/processManager.mjs';
+import { createProjectInstaller } from './src/projectInstall.mjs';
 import { createAppLibrary } from './src/appLibrary.mjs';
 
 import {
@@ -19,8 +21,10 @@ const openaiApiKey = process.env.OPENAI_API_KEY || '';
 const openaiModel = process.env.OPENAI_MODEL || 'gpt-5.4-mini';
 
 export function createDashboardServer({
-  localManager = createLocalRepoManager(),
-  appLibrary = createAppLibrary({ repoRoot: localManager.root })
+  processManager = createProcessManager(),
+  projectInstaller = createProjectInstaller({ processManager }),
+  localManager = createLocalRepoManager({ projectInstaller }),
+  appLibrary = createAppLibrary({ processManager, repoRoot: localManager.root, installer: projectInstaller })
 } = {}) {
   const csrfToken = randomBytes(32).toString('hex');
   const server = http.createServer(async (request, response) => {
@@ -42,10 +46,26 @@ export function createDashboardServer({
           sendJson(response, 200, repos ? { ...status, repos } : status);
         } else if (request.url === '/api/local/apps') {
           const { action, fullName, id } = body;
-          sendJson(response, 200, await appLibrary.request({ action, fullName, id }));
+          const input = { action, fullName, id };
+          if (action === 'discover') input.repos = body.repos;
+          if (action === 'restore-links') input.links = body.links;
+          if (action === 'launch-linked') Object.assign(input, launchProfile(body));
+          sendJson(response, 200, await appLibrary.request(input));
+        } else if (request.url === '/api/local/processes') {
+          const { action, key } = body;
+          if (action === 'list') sendJson(response, 200, { processes: processManager.list() });
+          else if (['open', 'stop'].includes(action) && typeof key === 'string' && key) {
+            sendJson(response, 200, await processManager[action](key));
+          } else throw requestError(400, 'Choose an app and a supported process action.');
+        } else if (request.url === '/api/local/check-updates') {
+          sendJson(response, 200, await localManager.checkUpdates(body.repos));
+        } else if (request.url === '/api/local/preview-update') {
+          sendJson(response, 200, await localManager.previewUpdate(body.fullName));
         } else if (request.url === '/api/local/action') {
           // Only these fields cross into Git; browser credentials are never forwarded.
-          sendJson(response, 200, await localManager.runAction({ fullName: body.fullName, action: body.action }));
+          sendJson(response, 200, await localManager.runAction({
+            fullName: body.fullName, action: body.action, ...(body.action === 'launch' ? launchProfile(body) : {})
+          }));
         } else if (request.url === '/api/local/log') {
           // Live tail of the install log while an install or update-app runs.
           sendJson(response, 200, await localManager.readLog({ fullName: body.fullName }));
@@ -95,6 +115,9 @@ export function createDashboardServer({
         ...(error.code === 'SESSION_EXPIRED' ? { code: 'SESSION_EXPIRED' } : {}) });
     }
   });
+  server.once('close', () => {
+    processManager.shutdown().catch(() => console.warn('Could not stop all dashboard processes.'));
+  });
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
   return server;
@@ -116,6 +139,12 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const shutdown = () => server.close(() => { process.exitCode = 0; });
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
+}
+
+function launchProfile({ profile }) {
+  if (profile === undefined) return {};
+  if (!['auto', 'dev', 'start', 'production', 'game', 'editor'].includes(profile)) throw requestError(400, 'Unknown launch profile.');
+  return { profile };
 }
 
 function requestError(statusCode, message) {
@@ -259,7 +288,8 @@ async function serveStatic(request, response) {
   const url = new URL(request.url, `http://localhost:${port}`);
   const pathname = url.pathname === '/' ? '/index.html' : url.pathname;
   // Explicit public assets only: never expose .git, source, scripts, or local config.
-  const publicFiles = new Set(['/index.html', '/favicon.png', '/app-icon.png', '/assets/icons/app-icon.png']);
+  const publicFiles = new Set(['/index.html', '/favicon.png', '/app-icon.png', '/assets/icons/app-icon.png',
+    '/assets/launcher.js', '/assets/launcher.css', '/assets/launcherSettings.js']);
   if (!publicFiles.has(pathname)) {
     response.writeHead(404);
     response.end('Not found');

@@ -5,16 +5,17 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { inspectProject, spawnTarget, withoutDashboardPort } from '../src/projectInstall.mjs';
+import { inspectProject, nodeLaunchEnv, spawnTarget, withoutDashboardPort } from '../src/projectInstall.mjs';
 
-export function openBrowser(url, { platform = process.platform, start = spawn } = {}) {
+export function openBrowser(url, { platform = process.platform, start = spawn, onError = () => console.log(`Open ${url} in your browser.`) } = {}) {
   if (process.env.REPO_DASHBOARD_NO_OPEN === '1') return;
   if (!['darwin', 'win32'].includes(platform)) return;
   const windows = platform === 'win32';
   const file = windows ? path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe') : '/usr/bin/open';
   const args = windows ? ['url.dll,FileProtocolHandler', url] : [url];
   const child = start(file, args, { stdio: 'ignore', shell: false, windowsHide: true, env: withoutDashboardPort() });
-  child.on('error', () => console.log(`Open ${url} in your browser.`));
+  child.on('error', onError);
+  return child;
 }
 
 export function loopbackUrl(text) {
@@ -102,7 +103,8 @@ export async function launchProject(recordPath) {
   const saved = JSON.parse(await readFile(recordPath, 'utf8'));
   if (saved.version !== 1 || saved.setupIncomplete) throw new Error('App setup is incomplete. Choose Launch app in Repo Dashboard to try the current project.');
   const current = await inspectProject(saved);
-  if (!current.supported || current.fingerprint !== saved.fingerprint || current.kind !== saved.kind || current.manager !== saved.manager || current.script !== saved.script) {
+  const sameScript = current.script === saved.script || (saved.launchOnly && current.kind === 'node' && ['dev', 'start'].includes(saved.script) && current.modes?.includes(saved.script));
+  if (!current.supported || current.fingerprint !== saved.fingerprint || current.kind !== saved.kind || current.manager !== saved.manager || !sameScript) {
     throw new Error('Project setup has changed. Choose Launch app in Repo Dashboard to use the current project.');
   }
   if (saved.kind === 'static') {
@@ -121,8 +123,7 @@ export async function launchProject(recordPath) {
   // already handles this; the launcher must too.
   const windowsVerbatimArguments = process.platform === 'win32' && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(spawnFile);
   const child = spawn(spawnFile, spawnArgs, { cwd: saved.directory, shell: false, detached: process.platform !== 'win32', windowsVerbatimArguments,
-    env: { ...withoutDashboardPort(), NODE_ENV: 'development', HOST: '127.0.0.1', BROWSER: 'none',
-      COREPACK_ENABLE_AUTO_PIN: '0', COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' }, stdio: ['inherit', 'pipe', 'pipe'] });
+    env: nodeLaunchEnv(process.env, saved.profile), stdio: ['inherit', 'pipe', 'pipe'] });
   child.stdout.pipe(process.stdout, { end: false });
   child.stderr.pipe(process.stderr, { end: false });
   watchProjectUrls([child.stdout, child.stderr], openBrowser);

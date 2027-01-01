@@ -65,6 +65,134 @@ test('clones into owner/repo and safely fast-forwards; status never fetches', as
   assert.equal((await readFile(path.join(f.checkout, 'README.md'), 'utf8')).replaceAll('\r\n', '\n'), 'next version\n');
 });
 
+test('checks and previews compare remote changes without fetching into the checkout or running setup', async (t) => {
+  const f = await fixture(t);
+  const packageFile = path.join(f.seed, 'package.json');
+  await writeFile(packageFile, JSON.stringify({ dependencies: { alpha: '^1.0.0', beta: '2.0.0' } }));
+  await writeFile(path.join(f.seed, 'old.txt'), 'old');
+  await git(f.seed, 'add', '.');
+  await f.push('base');
+  await f.clone();
+  const current = await f.manager.previewUpdate(fullName);
+  assert.equal(current.status, 'current', current.message);
+  assert.deepEqual(current.commits, []);
+  const original = await git(f.checkout, 'rev-parse', 'HEAD');
+  await writeFile(path.join(f.checkout, 'README.md'), 'uncommitted');
+  const index = await readFile(path.join(f.checkout, '.git/index'));
+  const fetchHead = path.join(f.checkout, '.git/FETCH_HEAD');
+  await writeFile(fetchHead, 'preserve me');
+  await writeFile(packageFile, JSON.stringify({
+    dependencies: { alpha: '^2.0.0', private: 'https://user:dummy-password@example.invalid/file' },
+    devDependencies: { '@team/cli': '~1.2.3' }, scripts: { postinstall: 'node setup.mjs' }
+  }));
+  await writeFile(path.join(f.seed, 'setup.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'yes')");
+  await writeFile(path.join(f.seed, 'yarn.lock'), 'example');
+  await git(f.seed, 'rm', 'old.txt');
+  await git(f.seed, 'add', '.');
+  await f.push('one');
+  await f.push('two');
+  const incoming = await git(f.seed, 'rev-parse', 'HEAD');
+  const check = (await f.manager.checkUpdates([fullName])).repos[0];
+  assert.equal(check.status, 'available', check.message);
+  assert.equal(check.remoteSha, incoming);
+  assert.equal(check.localSha, original);
+  assert.equal(check.commits, undefined);
+  const preview = await f.manager.previewUpdate(fullName);
+  assert.equal(preview.status, 'available', preview.message);
+  assert.equal(preview.behind, 2);
+  assert.equal(preview.ahead, 0);
+  assert.equal(preview.commits.length, 2);
+  assert.deepEqual(preview.commits[0], { sha: incoming, subject: 'Update readme' });
+  assert.deepEqual(preview.files, [
+    { status: 'M', path: 'README.md' }, { status: 'D', path: 'old.txt' }, { status: 'M', path: 'package.json' },
+    { status: 'A', path: 'setup.mjs' }, { status: 'A', path: 'yarn.lock' }
+  ]);
+  assert.deepEqual(preview.dependencies, ['package.json', 'yarn.lock']);
+  assert.deepEqual(preview.dependencyChanges, [
+    { file: 'package.json', section: 'dependencies', name: 'alpha', from: '^1.0.0', to: '^2.0.0' },
+    { file: 'package.json', section: 'dependencies', name: 'beta', from: '2.0.0', to: null },
+    { file: 'package.json', section: 'dependencies', name: 'private', from: null, to: 'hidden' },
+    { file: 'package.json', section: 'devDependencies', name: '@team/cli', from: null, to: '~1.2.3' }
+  ]);
+  assert.doesNotMatch(JSON.stringify(preview), /dummy-password|example\.invalid/);
+  assert.equal(await readFile(path.join(f.checkout, 'README.md'), 'utf8'), 'uncommitted');
+  assert.equal(await readFile(fetchHead, 'utf8'), 'preserve me');
+  assert.deepEqual(await readFile(path.join(f.checkout, '.git/index')), index);
+  assert.equal(await git(f.checkout, 'rev-parse', 'HEAD'), original);
+  assert.equal(await git(f.checkout, 'rev-parse', 'origin/main'), original);
+  await assert.rejects(git(f.checkout, 'cat-file', '-e', incoming));
+  await assert.rejects(readFile(path.join(f.checkout, 'ran')), { code: 'ENOENT' });
+});
+
+test('checks respect local commits and previews only show the incoming side of a divergence', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  await writeFile(path.join(f.checkout, 'local.txt'), 'local');
+  await git(f.checkout, 'add', '.');
+  await git(f.checkout, 'commit', '-m', 'local work');
+  const local = (await f.manager.checkUpdates([fullName])).repos[0];
+  assert.equal(local.status, 'current', local.message);
+  assert.equal(local.ahead, 1);
+  await f.push();
+  const preview = await f.manager.previewUpdate(fullName);
+  assert.equal(preview.status, 'blocked', preview.message);
+  assert.equal(preview.diverged, true);
+  assert.equal(preview.ahead, 1);
+  assert.equal(preview.behind, 1);
+  assert.deepEqual(preview.files, [{ status: 'M', path: 'README.md' }]);
+  await git(f.checkout, 'fetch', 'origin');
+  const known = (await f.manager.checkUpdates([fullName])).repos[0];
+  assert.equal(known.diverged, true);
+  assert.equal(known.status, 'blocked');
+});
+
+test('preview follows the configured upstream and flags partial dependency summaries and long file lists', async (t) => {
+  const f = await fixture(t);
+  await git(f.seed, 'checkout', '-b', 'stable/release');
+  await git(f.seed, 'push', '-u', 'origin', 'stable/release');
+  await f.clone();
+  await git(f.checkout, 'branch', '--set-upstream-to=origin/stable/release');
+  await mkdir(path.join(f.seed, 'web'));
+  await writeFile(path.join(f.seed, 'web', 'package.json'), JSON.stringify({ dependencies: { added: '>=1.2' } }));
+  await writeFile(path.join(f.seed, 'package.json'), '{invalid manifest');
+  await Promise.all(Array.from({ length: 100 }, (_, i) => writeFile(path.join(f.seed, `file-${i}.txt`), 'x')));
+  await git(f.seed, 'add', '.');
+  await git(f.seed, 'commit', '-m', 'Release additions');
+  await git(f.seed, 'push');
+  const preview = await f.manager.previewUpdate(fullName);
+  assert.equal(preview.status, 'available', preview.message);
+  assert.equal(preview.branch, 'main');
+  assert.equal(preview.fileCount, 102);
+  assert.equal(preview.files.length, 100);
+  assert.equal(preview.truncated, true);
+  assert.equal(preview.dependencyChangesIncomplete, true);
+  assert.deepEqual(preview.dependencies, ['package.json', 'web/package.json']);
+  assert.deepEqual(preview.dependencyChanges, [
+    { file: 'web/package.json', section: 'dependencies', name: 'added', from: null, to: '>=1.2' }
+  ]);
+});
+
+test('update checks isolate invalid rows, enforce checkout and upstream identity and report unavailable remotes', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  const { repos } = await f.manager.checkUpdates(['../escape', fullName, 'owner/missing']);
+  assert.deepEqual(repos.map(repo => repo.status), ['blocked', 'current', 'blocked']);
+  await assert.rejects(f.manager.previewUpdate('../escape'), { statusCode: 400 });
+  await assert.rejects(f.manager.checkUpdates('owner/demo'), { statusCode: 400 });
+  await git(f.checkout, 'checkout', '--detach');
+  assert.match((await f.manager.previewUpdate(fullName)).message, /Detached/);
+  await git(f.checkout, 'checkout', 'main');
+  await git(f.checkout, 'config', 'branch.main.remote', 'elsewhere');
+  assert.equal((await f.manager.previewUpdate(fullName)).status, 'blocked');
+  await git(f.checkout, 'config', 'branch.main.remote', 'origin');
+  await rm(f.remote, { recursive: true });
+  const unknown = await f.manager.previewUpdate(fullName);
+  assert.equal(unknown.status, 'unknown');
+  assert.ok(!unknown.message.includes(f.temp));
+  await git(f.checkout, 'remote', 'set-url', 'origin', 'https://github.com/other/repo.git');
+  assert.match((await f.manager.previewUpdate(fullName)).message, /origin does not match/);
+});
+
 test('status reports the project icon when the checkout has a favicon', async (t) => {
   const f = await fixture(t);
   await f.clone();
@@ -264,16 +392,17 @@ test('verified checkouts remain launchable when Git history prevents updates', a
   await f.clone();
   const launched = [];
   const manager = createLocalRepoManager({ ...f.options, projectInstaller: {
-    describe: async () => ({ canLaunch: true, ready: false, supported: true, managed: false }),
-    launch: async ({ directory }) => { launched.push(directory); return { message: 'Started' }; }
+    describe: async () => ({ canLaunch: true, ready: false, supported: true, managed: false, modes: ['auto', 'editor'] }),
+    launch: async input => { launched.push(input); return { message: 'Started' }; }
   } });
   const checkLaunch = async (state) => {
     const repo = (await manager.status([fullName])).repos[0];
     assert.equal(repo.state, state);
     assert.equal(repo.verified, true);
     assert.equal(repo.project.canLaunch, true);
+    assert.deepEqual(repo.project.modes, ['auto', 'editor']);
     await assert.rejects(manager.runAction({ fullName, action: 'update' }), { statusCode: 409 });
-    await manager.runAction({ fullName, action: 'launch' });
+    await manager.runAction({ fullName, action: 'launch', profile: 'editor' });
   };
   await writeFile(path.join(f.checkout, 'local.txt'), 'work in progress');
   await checkLaunch('dirty');
@@ -286,7 +415,7 @@ test('verified checkouts remain launchable when Git history prevents updates', a
   await checkLaunch('blocked');
   await git(f.checkout, 'remote', 'set-url', 'origin', 'https://github.com/other/repo.git');
   await assert.rejects(manager.runAction({ fullName, action: 'launch' }), /origin/);
-  assert.deepEqual(launched, Array(3).fill(f.checkout));
+  assert.deepEqual(launched, Array(3).fill({ directory: f.checkout, fullName, profile: 'editor' }));
 });
 
 test('does not overwrite existing folders or act on a parent repository', async (t) => {

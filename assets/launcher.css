@@ -1,0 +1,70 @@
+.apps-view #tokenPanel, .apps-view #dashboard, .apps-view #repoMetrics,
+.apps-view #localScan, .apps-view #localUpdateAll, .apps-view #localInfoToggle,
+.apps-view #localInfo, .apps-view #chatToggle, .apps-view #chatShell, .apps-view:not(.library-updating) #localResults, .apps-view:not(.library-updating) #localProgress { display: none; }
+
+#launcherSummary:not(:empty) { margin-top: 10px; }
+#launcherSummary button, .app-move button { min-height: 30px; font-size: 12px; }
+#appSearch, #appSort, .launch-modes select, .launcher-dialog input, .launcher-dialog select {
+  min-width: 0; max-width: 100%; min-height: 34px; padding: 5px 9px;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  font-size: 13px; background: var(--panel); color: var(--text);
+}
+#appSearch { width: min(220px, 100%); }
+#appList {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(305px, 100%), 1fr));
+  gap: 14px; max-height: none; overflow: visible; margin: 16px 0;
+}
+#appList:empty { display: none; }
+#appList .app-row {
+  flex-flow: column nowrap; justify-content: start; align-items: stretch; padding: 16px;
+  background: var(--panel-soft); border: 1px solid var(--border); border-radius: var(--radius);
+}
+#appList .app-intro {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px;
+  align-items: center; flex: none; min-width: 0; font-size: 16px;
+}
+.app-intro small { font-size: 12px; line-height: 1.45; }
+.app-art {
+  display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px;
+  overflow: hidden; background: var(--accent-soft); color: var(--accent-text);
+}
+.app-art .icon { width: 23px; height: 23px; }
+.app-art img { width: 100%; height: 100%; object-fit: contain; }
+#appList .favorite { font-size: 23px; padding: 0 7px; color: var(--muted); }
+#appList .favorite[aria-pressed=true] { color: var(--warn); }
+#appList .app-actions { margin-top: auto; }
+.app-move { margin-left: auto; display: flex; gap: 4px; }
+.app-move button { font-size: 16px; padding: 0 7px; }
+.app-runtime { display: grid; gap: 7px; min-width: 0; }
+.app-runtime strong { font-size: 12px; }
+.local-repo .app-runtime, .local-repo .preview-link { margin-bottom: 9px; }
+.launch-modes select { flex: 1; width: 125px; font-size: 12px; }
+.launch-error {
+  background: var(--danger-bg); color: var(--danger); border-radius: 8px; padding: 9px;
+  font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.launcher-dialog {
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow-lg);
+  width: min(620px, calc(100% - 24px)); padding: 20px; max-height: 85vh;
+  overflow: auto; overflow-wrap: anywhere; font-size: 14px; line-height: 1.55;
+}
+.launcher-dialog::backdrop { background: rgba(8, 17, 30, .48); }
+.launcher-dialog .local-heading { margin-bottom: 12px; }
+.launcher-dialog h2 { font-size: 18px; flex: 1; }
+.launcher-dialog h3 { font-size: 15px; margin-bottom: 5px; }
+.launcher-dialog .local-buttons, #launcherNotice:not(:empty) { margin-top: 16px; }
+.launcher-dialog small { display: block; color: var(--muted); }
+.setting-row {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+  gap: 10px; padding: 12px 0; border-top: 1px solid var(--border);
+}
+.setting-row > div { flex: 1; min-width: min(170px, 100%); }
+.change-list { list-style: none; padding: 0; margin: 0 0 12px; }
+.change-list li { padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.change-list code { color: var(--accent-text); padding-right: 6px; }
+@media (max-width: 600px) {
+  .launcher-dialog { padding: 14px; }
+  #appSearch, #appSort { flex: 1 1 135px; }
+  #appList .app-row { padding: 12px; }
+}

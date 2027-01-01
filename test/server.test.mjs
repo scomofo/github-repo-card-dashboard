@@ -128,3 +128,52 @@ test('install log tails are served to the local session only', async (t) => {
   const rejected = await f.post('/api/local/log', { fullName: 'owner/repo' }, { 'X-Repo-Dashboard-Token': 'bad' });
   assert.equal(rejected.status, 403);
 });
+
+test('launcher endpoints expose public scripts and forward only scoped action fields', async t => {
+  const events = [];
+  const processManager = {
+    list() { return [{ key: 'owner/app', status: 'running' }]; },
+    async stop(key) { events.push({ stop: key }); return { status: 'stopped' }; },
+    async open(key) { events.push({ open: key }); return { status: 'running' }; },
+    async shutdown() { events.push({ shutdown: true }); }
+  };
+  const localManager = {
+    async checkUpdates(repos) { events.push({ check: repos }); return { repos: [] }; },
+    async previewUpdate(fullName) { events.push({ preview: fullName }); return { commits: [] }; },
+    async runAction(action) { events.push(action); return { message: 'Done' }; }
+  };
+  const server = createDashboardServer({ processManager, localManager });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { if (server.listening) server.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const { csrfToken } = await fetch(base + '/api/health').then(res => res.json());
+  for (const name of ['launcher.css', 'launcher.js', 'launcherSettings.js']) {
+    const res = await fetch(base + '/assets/' + name);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), name.endsWith('.css') ? /css/ : /javascript/);
+    await res.text();
+  }
+  const post = (endpoint, body, token = csrfToken) => fetch(base + '/api/local/' + endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base, 'X-Repo-Dashboard-Token': token },
+    body: JSON.stringify({ ...body, pid: 1, path: '/elsewhere', command: 'ignored', githubToken: 'SECRET' })
+  });
+  const key = 'owner/app';
+  for (const endpoint of ['processes', 'check-updates', 'preview-update']) {
+    assert.equal((await post(endpoint, { action: 'stop', key }, '')).status, 403);
+  }
+  assert.equal((await post('processes', { action: 'stop' })).status, 400);
+  assert.equal((await post('processes', { action: 'start', key })).status, 400);
+  assert.equal((await post('action', { action: 'launch', fullName: key, profile: 'shell' })).status, 400);
+  assert.equal((await post('apps', { action: 'launch-linked', id: 'x', profile: 'shell' })).status, 400);
+  assert.equal((await (await post('processes', { action: 'list' })).json()).processes[0].key, key);
+  await post('processes', { action: 'open', key });
+  await post('processes', { action: 'stop', key });
+  await post('check-updates', { repos: [key] });
+  await post('preview-update', { fullName: key });
+  await post('action', { action: 'launch', fullName: key, profile: 'production' });
+  await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  assert.deepEqual(events, [
+    { open: key }, { stop: key }, { check: [key] }, { preview: key },
+    { action: 'launch', fullName: key, profile: 'production' }, { shutdown: true }
+  ]);
+});

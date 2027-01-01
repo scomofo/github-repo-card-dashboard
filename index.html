@@ -1362,6 +1362,7 @@
       .chat-shell { right: 8px; bottom: 8px; width: calc(100vw - 16px); }
     }
   </style>
+  <link rel="stylesheet" href="./assets/launcher.css">
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -1412,13 +1413,29 @@
           <button id="localScan" class="hidden" type="button" disabled>Scan local status</button>
           <button id="localUpdateAll" class="hidden" type="button" disabled>Update installed</button>
           <button id="localReconnect" class="ghost hidden" type="button">Reconnect</button>
+          <button id="launcherOptions" class="ghost" type="button">Settings &amp; backup</button>
           <button id="localInfoToggle" class="ghost" type="button" aria-expanded="false" aria-controls="localInfo">How it works</button>
         </div>
       </div>
+      <div id="launcherSummary" class="local-toolbar"></div>
       <div id="localLibrary" class="local-extra hidden">
+        <div class="local-heading">
+          <h2>My apps</h2>
+          <div class="local-toolbar">
+            <input type="search" id="appSearch" placeholder="Find an app…" aria-label="Find an app">
+            <select id="appSort" aria-label="Sort apps">
+              <option value="custom">Custom order</option>
+              <option value="favorite">Favorites first</option>
+              <option value="recent">Recently launched</option>
+              <option value="name">Name</option>
+            </select>
+            <label class="local-note"><input type="checkbox" id="appHome"> Open here on startup</label>
+          </div>
+        </div>
         <div class="local-toolbar">
           <button type="button" data-app-action="link-app">Link app…</button>
           <button type="button" data-app-action="link-folder">Link project folder…</button>
+          <button type="button" data-launcher="discover">Find installed apps</button>
           <button type="button" class="ghost" data-app-action="list">Refresh list</button>
         </div>
         <p class="local-note">Open an app without signing in to GitHub. Link a trusted app, shortcut or project folder from this computer. Unlinking keeps its files.</p>
@@ -1612,6 +1629,16 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </main>
 
+  <dialog class="launcher-dialog" id="launcherDialog" aria-labelledby="launcherTitle">
+    <div class="local-heading">
+      <h2 id="launcherTitle"></h2>
+      <button type="button" class="ghost" data-launcher="close" aria-label="Close dialog">Close</button>
+    </div>
+    <div id="launcherBody"></div>
+    <p class="local-note" id="launcherNotice" role="status"></p>
+  </dialog>
+  <script src="./assets/launcherSettings.js"></script>
+  <script src="./assets/launcher.js"></script>
   <script>
     const STORAGE_TOKEN = 'repoDashboard.githubToken';
     const STORAGE_CACHE = 'repoDashboard.cache.v3';
@@ -1700,6 +1727,11 @@
       nodes { number title url isDraft updatedAt reviewDecision author { login } }
     `;
 
+    const launcher = window.createLauncher?.({
+      state, els, escapeHtml, icon, localRequest, runLocalAction, libraryAction, localManagerReady,
+      applyLink, renderLocalViews, render, loadPins, saveSettings, syncControls, applyTheme, showToast,
+      canUpdateLocal, batchAction, scanLocalRepos, updateInstalledRepos, closeLocalLibrary, hydrateProjectIcons
+    });
     init();
 
     function init() {
@@ -1771,6 +1803,7 @@
         if (!els.localLibrary.classList.contains('hidden')) return closeLocalLibrary();
         els.localLibrary.classList.remove('hidden');
         els.libraryToggle.setAttribute('aria-expanded', 'true');
+        launcher?.showLibrary(true);
         libraryAction('list');
       });
       els.localLibrary.addEventListener('click', event => {
@@ -1778,7 +1811,7 @@
         if (button && !button.disabled) libraryAction(button.dataset.appAction, button.dataset);
       });
       els.localScan.addEventListener('click', () => scanLocalRepos());
-      els.localUpdateAll.addEventListener('click', updateInstalledRepos);
+      els.localUpdateAll.addEventListener('click', launcher?.previewBatch || (() => updateInstalledRepos()));
       els.localReconnect.addEventListener('click', () => checkServer());
       els.forgetButton.addEventListener('click', forgetToken);
       els.themeButton.addEventListener('click', cycleTheme);
@@ -1839,7 +1872,10 @@
         if (localButton) {
           event.preventDefault();
           event.stopPropagation();
-          if (!localButton.disabled) await runLocalAction(localButton.dataset.localRepo, localButton.dataset.localAction);
+          if (localButton.disabled) return;
+          const { localRepo, localAction } = localButton.dataset;
+          if (launcher && ['update', 'update-app'].includes(localAction)) return launcher.preview(localRepo, localAction);
+          await runLocalAction(localRepo, localAction);
           return;
         }
         const copy = event.target.closest('[data-copy]');
@@ -1854,6 +1890,14 @@
       });
 
       document.addEventListener('keydown', (event) => {
+        if (event.target.closest?.('dialog')) return;
+        if (els.app.classList.contains('apps-view')) {
+          if (event.key === '/' && !event.target.matches('input,select,textarea')) {
+            event.preventDefault();
+            document.getElementById('appSearch').focus();
+          }
+          return;
+        }
         const typing = ['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName);
         if (event.key === 'Escape') {
           if (state.drawerRepo) closeDrawer();
@@ -3050,25 +3094,12 @@
     }
 
     function closeLocalLibrary() {
+      launcher?.showLibrary(false);
       els.localLibrary.classList.add('hidden');
       els.libraryToggle.setAttribute('aria-expanded', 'false');
+      els.libraryToggle.classList.toggle('hidden', !localManagerReady() || !state.server.appLibrary);
       els.appList.replaceChildren();
       els.appStatus.textContent = '';
-    }
-
-    function renderAppList(apps) {
-      els.appList.innerHTML = apps.map(item => {
-        const checkout = item.kind === 'checkout';
-        const label = checkout ? (item.manual ? 'Local project' : 'Dashboard installation') : [item.fullName, item.target].filter(Boolean).join(' · ');
-        return `<div class="app-row">
-          <div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(label)}</small></div>
-          <div class="local-buttons">
-            <button class="primary" type="button" data-app-action="${checkout ? 'launch' : 'launch-linked'}"
-              data-id="${escapeAttr(item.id || '')}" data-full-name="${escapeAttr(item.fullName || '')}" aria-label="Launch ${escapeAttr(item.name)}">${icon('play')}Launch app</button>
-            ${checkout ? '' : `<button type="button" data-app-action="unlink" data-id="${escapeAttr(item.id)}">Unlink</button>`}
-          </div>
-        </div>`;
-      }).join('') || '<p class="local-note">No apps yet. Link an existing app or install one from a repository card.</p>';
     }
 
     function applyLink(result) {
@@ -3080,28 +3111,34 @@
       }
     }
 
-    async function libraryAction(action, { id, fullName } = {}) {
+    async function libraryAction(action, { id, fullName, profile } = {}) {
       if (!state.server.appLibrary || state.local.libraryBusy) return;
       state.local.libraryBusy = true;
       els.appStatus.textContent = action.startsWith('link-') ? 'Choose a trusted app or folder on this computer…'
         : action.startsWith('launch') ? 'Starting…' : 'Loading…';
-      els.localLibrary.querySelectorAll('button').forEach(button => { button.disabled = true; });
+      const buttons = els.localLibrary.querySelectorAll('button:enabled');
+      buttons.forEach(button => { button.disabled = true; });
       try {
+        const key = id ? 'linked/' + id : fullName;
+        const mode = action.startsWith('launch') ? launcher?.profile(key, profile) : undefined;
         const result = action === 'launch'
-          ? await localRequest('/api/local/action', { action, fullName })
-          : await localRequest('/api/local/apps', { action, id });
+          ? await localRequest('/api/local/action', { action, fullName, profile: mode })
+          : await localRequest('/api/local/apps', { action, id, profile: mode });
+        if (action.startsWith('launch')) launcher?.launched(key);
         applyLink(result);
         if (els.localLibrary.classList.contains('hidden')) return;
         if (!action.startsWith('launch') && !result.cancelled) {
           const { apps } = action === 'list' ? result : await localRequest('/api/local/apps', { action: 'list' });
-          if (!els.localLibrary.classList.contains('hidden')) renderAppList(apps);
+          if (!els.localLibrary.classList.contains('hidden')) launcher?.renderApps(apps);
         }
-        if (!els.localLibrary.classList.contains('hidden')) els.appStatus.textContent = result.message || '';
+        if (!els.localLibrary.classList.contains('hidden')) els.appStatus.textContent =
+          action.startsWith('launch') && result.message === 'Starting the app…' ? '' : result.message || '';
       } catch (error) {
+        if (action.startsWith('launch')) launcher?.failed(id ? 'linked/' + id : fullName, error.message);
         if (!els.localLibrary.classList.contains('hidden')) els.appStatus.textContent = error.message;
       } finally {
         state.local.libraryBusy = false;
-        els.localLibrary.querySelectorAll('button').forEach(button => { button.disabled = false; });
+        buttons.forEach(button => { button.disabled = false; });
         renderLocalViews();
         if (action === 'unlink' && state.quick === 'installed') render();
       }
@@ -3131,7 +3168,7 @@
       for (const control of [els.repoMetrics, els.localScan, els.localUpdateAll]) {
         control.classList.toggle('hidden', !state.repos.length);
       }
-      els.libraryToggle.classList.toggle('hidden', !available || !state.server.appLibrary);
+      els.libraryToggle.classList.toggle('hidden', (!available || !state.server.appLibrary) && els.localLibrary.classList.contains('hidden'));
       els.localScan.disabled = !available || !state.repos.length || busy;
       els.localScan.innerHTML = `${icon('search')}${state.local.scanning ? 'Scanning…' : 'Scan local status'}`;
       els.localUpdateAll.disabled = !available || !state.local.gitAvailable || busy || !eligible.length;
@@ -3175,10 +3212,12 @@
       const canOpen = available && ['darwin', 'win32'].includes(state.server.platform) && repo?.installed && repo.state !== 'blocked' && !busy;
       const openerLabels = state.server.platform === 'win32' ? ['Explorer', 'Command Prompt'] : ['Finder', 'Terminal'];
       const canLaunch = available && canLaunchLocal(repo) && !busy && (repo?.linkedApp ? state.server.appLibrary : state.server.projectInstall);
-      const canLink = state.server.appLibrary && available && !busy;
+      const canLink = state.server.appLibrary && available && !busy && !launcher?.activeLink(repo?.linkedApp);
       const linked = repo?.linkedApp;
       const appMessage = repo?.project?.message || (repo?.installed && !repo.project?.ready ? 'Source is downloaded. App setup has not completed.' : '');
       const launchMessage = state.local.launchMessages.get(fullName);
+      const launchControls = launcher?.card(repo, fullName, busy) || '';
+      const running = linked ? launcher?.activeLink(linked) : launcher?.isActive(fullName);
       return `<div class="local-repo">
         <div class="local-state-row"><span class="badge ${tone}">${escapeHtml(label)}</span>
           ${kindBadge ? `<span class="badge info" title="Detected project type">${escapeHtml(kindBadge)}</span>` : ''}
@@ -3189,11 +3228,12 @@
         ${detail && repo?.project?.launcherPath ? `<code class="local-path">${escapeHtml(repo.project.launcherPath)}</code>` : ''}
         ${linked ? `<p class="local-note">Linked · ${escapeHtml(detail ? linked.target : linked.name)}</p>` : ''}
         ${appMessage && (detail || !linked && !repo?.project?.ready) ? `<p class="local-note">${escapeHtml(appMessage)}</p>` : ''}
+        ${launchControls}
         ${launchMessage ? `<p class="local-note" role="status"><strong>Launch app</strong> · ${escapeHtml(launchMessage)}</p>` : ''}
         ${repo?.message && (detail || !allowed && repo.state !== 'not-installed') ? `<p class="local-note">${escapeHtml(repo.message)}</p>` : ''}
         <div class="local-buttons">
-          ${button(action || 'install', actionLabel, launching ? canLaunch : canManageApp && allowed, true)}
-          ${linked && canLaunchCheckout(repo) ? button('launch', 'Launch checkout', canManageApp) : ''}
+          ${launching && running ? '' : button(action || 'install', actionLabel, launching ? canLaunch : canManageApp && allowed, true)}
+          ${linked && canLaunchCheckout(repo) && !launcher?.isActive(fullName) ? button('launch', 'Launch checkout', canManageApp) : ''}
           ${managedApp(repo) && canUpdateLocal(repo) ? button('update-app', 'Update app', canManageApp) : ''}
           ${launching && canInstallLocal(repo) && (!repo.project?.ready || detail) ? button('install', repo.project?.ready ? 'Reinstall' : 'Install locally', canManageApp) : ''}
           ${repo?.installed ? `${button('open', openerLabels[0], canOpen)}${button('terminal', openerLabels[1], canOpen)}` : ''}
@@ -3221,6 +3261,7 @@
       });
       hydrateProjectIcons(document);
       if (state.repos.length) renderChips(baseFiltered());
+      launcher?.sync();
     }
 
     function localResult(fullName, message, success = true) {
@@ -3304,11 +3345,12 @@
           renderLocalViews();
           if (state.quick === 'installed') render();
           if (state.repos !== scannedRepos) scanLocalRepos({ quiet: true });
+          else launcher?.scanned();
         }
       }
     }
 
-    async function runLocalAction(fullName, action, { bulk = false } = {}) {
+    async function runLocalAction(fullName, action, { bulk = false, profile } = {}) {
       if (!state.repos.some((repo) => repo.fullName === fullName) || !['clone', 'update', 'install', 'update-app', 'launch', 'open', 'terminal', 'stash', 'repair-lockfile', 'link-app', 'link-folder', 'unlink', 'launch-linked'].includes(action)) return false;
       if (!localManagerReady() || state.local.pending.has(fullName) || state.local.scanning || state.local.bulk && !bulk) return false;
       if (['install', 'update-app', 'launch', 'repair-lockfile'].includes(action) && !state.server.projectInstall) {
@@ -3325,6 +3367,9 @@
       if (library && !state.server.appLibrary) return false;
       if (['unlink', 'launch-linked'].includes(action) && !local?.linkedApp) return false;
       const launching = action === 'launch' || action === 'launch-linked';
+      const key = action === 'launch-linked' ? 'linked/' + local.linkedApp.id : fullName;
+      const mode = launching ? launcher?.profile(key, profile) : undefined;
+      if (launching && !profile && launcher?.openActive(key)) return true;
       state.local.pending.add(fullName);
       if (launching) state.local.launchMessages.set(fullName, 'Starting…');
       const actionVerb = { 'link-app': 'Choosing an app for', 'link-folder': 'Choosing a project folder for', unlink: 'Unlinking', 'launch-linked': 'Launching', clone: 'Downloading source for', update: 'Updating source for', install: 'Installing app and dependencies for', 'update-app': 'Updating app and dependencies for', launch: 'Launching', stash: 'Stashing local changes for', 'repair-lockfile': 'Repairing the lockfile for' }[action] || 'Opening';
@@ -3356,16 +3401,22 @@
       }
       try {
         const body = library
-          ? await localRequest('/api/local/apps', { fullName, action, id: local?.linkedApp?.id })
-          : await localRequest('/api/local/action', { fullName, action });
+          ? await localRequest('/api/local/apps', { fullName, action, id: local?.linkedApp?.id, profile: mode })
+          : await localRequest('/api/local/action', { fullName, action, profile: mode });
         if (body.repo) state.local.repos.set(fullName, { ...body.repo, linkedApp: local?.linkedApp });
         if (library) applyLink(body);
-        if (launching) state.local.launchMessages.set(fullName, body.message || 'Launcher opened.');
-        else if (['install', 'update-app'].includes(action)) state.local.launchMessages.delete(fullName);
+        if (launching) {
+          if (body.message === 'Starting the app…') state.local.launchMessages.delete(fullName);
+          else state.local.launchMessages.set(fullName, body.message || 'Launcher opened.');
+          launcher?.launched(key);
+        } else if (['install', 'update-app'].includes(action)) state.local.launchMessages.delete(fullName);
         localResult(fullName, body.message || 'Done.');
         success = true;
       } catch (error) {
-        if (launching || library) state.local.launchMessages.set(fullName, error.message);
+        if (launching && launcher) {
+          state.local.launchMessages.delete(fullName);
+          launcher.failed(key, error.message);
+        } else if (launching || library) state.local.launchMessages.set(fullName, error.message);
         localResult(fullName, error.message, false);
       } finally {
         if (logTimer) { clearInterval(logTimer); logTimer = null; await pollLog(); }
@@ -3376,17 +3427,18 @@
           try { await readLocalStatus([fullName]); }
           catch (error) { localResult(fullName, `Could not refresh local status: ${error.message}`, false); }
         }
+        if (['clone', 'update', 'update-app', 'install'].includes(action)) launcher?.invalidate(fullName);
         state.local.pending.delete(fullName);
         if (!bulk) els.localProgress.textContent = success ? 'Done. See the result below.' : 'Action could not finish. See the result below.';
         renderLocalViews();
         if (!bulk && state.quick === 'installed') render();
         if (!bulk && state.server.appLibrary && !els.localLibrary.classList.contains('hidden')
-          && ['link-app', 'link-folder', 'unlink', 'install', 'update-app', 'launch'].includes(action)) libraryAction('list');
+          && ['link-app', 'link-folder', 'unlink', 'install', 'update', 'update-app', 'launch'].includes(action)) libraryAction('list');
       }
       return success;
     }
 
-    async function updateInstalledRepos() {
+    async function updateInstalledRepos(reviewed) {
       if (!localManagerReady() || state.local.bulk || state.local.scanning || state.local.pending.size) return;
       state.local.bulk = true;
       els.localResults.replaceChildren();
@@ -3400,10 +3452,12 @@
         const names = state.repos.map((repo) => repo.fullName);
         const statuses = await readLocalStatus(names);
         const installed = statuses.filter((repo) => repo.installed);
-        const eligible = installed.filter(canUpdateLocal);
-        for (const repo of installed.filter((item) => !canUpdateLocal(item))) {
+        const matchesReview = repo => !reviewed || reviewed.get(repo.fullName) === batchAction(repo);
+        const eligible = installed.filter(repo => canUpdateLocal(repo) && matchesReview(repo));
+        for (const repo of installed.filter(item => !canUpdateLocal(item) || !matchesReview(item))) {
           skipped++;
-          localResult(repo.fullName, `Skipped — ${repo.message || 'local changes or branch history need attention'}.`, false);
+          const reason = canUpdateLocal(repo) ? 'The update plan changed. Review this checkout again' : repo.message;
+          localResult(repo.fullName, `Skipped — ${reason || 'local changes or branch history need attention'}.`, false);
           if (repo.dirty) dirtySkipped.push(repo);
         }
         for (let i = 0; i < eligible.length; i++) {
@@ -3505,6 +3559,7 @@
       els.localReconnect.disabled = false;
       renderChatMode();
       renderLocalViews();
+      launcher?.connected();
       if (state.server.localRepos && state.repos.length) await scanLocalRepos({ quiet: true });
     }
 
@@ -3673,6 +3728,7 @@
       state.local.iconUrls.clear();
       state.local.scanned = false;
       closeLocalLibrary();
+      launcher?.reset();
       els.localProgress.textContent = '';
       els.localResults.replaceChildren();
       els.chatBody.innerHTML = chatIntro;

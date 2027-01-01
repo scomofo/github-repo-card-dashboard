@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createDashboardServer } from '../server.mjs';
 import { createAppLibrary } from '../src/appLibrary.mjs';
+import { commonLocations } from '../src/appDiscovery.mjs';
 import { createProjectInstaller } from '../src/projectInstall.mjs';
 
 async function fixture(t, platform = 'darwin') {
@@ -16,10 +17,13 @@ async function fixture(t, platform = 'darwin') {
   const selections = [];
   const choices = [];
   const opened = [];
-  const reload = () => createAppLibrary({
+  const reload = (options = {}) => createAppLibrary({
     platform, stateRoot, env, installer,
+    locations: commonLocations(platform, { HOME: root, USERPROFILE: root, ProgramFiles: path.join(root, 'Program Files') })
+      .filter(location => location.directory.startsWith(root + path.sep)),
     choose: async (kind, context) => { choices.push({ kind, context }); return selections.shift(); },
-    open: async (target, context) => { opened.push({ target, context }); }
+    open: async (target, context) => { opened.push({ target, context }); },
+    ...options
   });
   return { root, stateRoot, installer, choices, selections, opened, reload, library: reload() };
 }
@@ -115,7 +119,7 @@ test('the catalog discovers managed installations from disk and ignores unrelate
   await writeFile(path.join(folder, 'malformed.json'), '{');
   await writeFile(path.join(folder, 'wrong-name.json'), JSON.stringify({ version: 1, directory, fullName }));
   const { apps } = await f.reload().request({ action: 'list' });
-  assert.deepEqual(apps, [{ kind: 'checkout', name: fullName, fullName }]);
+  assert.deepEqual(apps, [{ kind: 'checkout', name: fullName, fullName, modes: ['auto'] }]);
 });
 
 test('local apps API requires the session and launches only picker selections when Git is unavailable', async (t) => {
@@ -160,6 +164,29 @@ test('local apps API requires the session and launches only picker selections wh
   ]);
   assert.equal((await post({ ...launch, id: supplied })).status, 409);
   assert.deepEqual(f.opened.map(call => call.target), [chosen]);
+
+  const target = path.join(f.root, 'Desktop', 'Existing.lnk');
+  await mkdir(path.dirname(target));
+  await writeFile(target, 'shortcut');
+  const discover = { action: 'discover', repos: ['owner/existing'], ...extra };
+  assert.equal((await post(discover, 'wrong-token')).status, 403);
+  const { suggestions } = await (await post(discover)).json();
+  assert.equal(suggestions.length, 1);
+  const confirm = { action: 'confirm-link', id: suggestions[0].id, fullName: 'owner/existing', ...extra };
+  const confirmed = await (await post(confirm)).json();
+  assert.equal(confirmed.linkedApp.target, target);
+  assert.equal((await post({ action: 'export-links' }, '')).status, 403);
+  const backup = await (await post({ action: 'export-links', ...extra })).json();
+  assert.equal(backup.links.items.length, 2);
+  assert.equal(JSON.stringify(backup).includes(health.csrfToken), false);
+  await post({ action: 'unlink', id: confirmed.linkedApp.id });
+  const restore = { action: 'restore-links', ...backup, ...extra };
+  assert.equal((await post(restore, '')).status, 403);
+  const restored = await (await post(restore)).json();
+  assert.equal(restored.restored, 1);
+  assert.equal(restored.skipped, 1);
+  assert.equal(restored.needsRelink, false);
+  assert.deepEqual(f.opened.map(call => call.target), [chosen]);
 });
 
 test('My apps remembers a manually launched checkout without managing it, deduplicates installs and respects the Git root', async t => {
@@ -173,9 +200,189 @@ test('My apps remembers a manually launched checkout without managing it, dedupl
   const other = createAppLibrary({ platform: 'darwin', repoRoot: f.root, stateRoot: f.stateRoot, installer: f.installer });
   await f.installer.launch({ directory, fullName });
   assert.equal((await f.installer.describe({ directory, fullName })).managed, false);
-  assert.deepEqual((await library.request({ action: 'list' })).apps, [{ kind: 'checkout', name: fullName, fullName, manual: true }]);
+  assert.deepEqual((await library.request({ action: 'list' })).apps, [{ kind: 'checkout', name: fullName, fullName, manual: true, modes: ['auto'] }]);
   assert.deepEqual((await other.request({ action: 'list' })).apps, []);
   await f.installer.install({ directory, fullName });
-  assert.deepEqual((await library.request({ action: 'list' })).apps, [{ kind: 'checkout', name: fullName, fullName }]);
+  assert.deepEqual((await library.request({ action: 'list' })).apps, [{ kind: 'checkout', name: fullName, fullName, modes: ['auto'] }]);
   assert.deepEqual((await other.request({ action: 'list' })).apps, []);
+});
+
+for (const platform of ['darwin', 'win32']) {
+  test(platform + ' suggests exact app matches and requires confirmation before linking', async t => {
+    const f = await fixture(t, platform);
+    const windows = platform === 'win32';
+    const parent = windows ? path.join(f.root, 'Program Files', 'Vendor') : path.join(f.root, 'Applications');
+    const target = path.join(parent, windows ? 'Sound Board.exe' : 'Sound Board.app');
+    const hidden = path.join(parent, 'extra', 'extra');
+    await mkdir(hidden, { recursive: true });
+    if (windows) await writeFile(target, 'fixture');
+    else await mkdir(target);
+    const ext = windows ? '.lnk' : '.command';
+    await writeFile(path.join(hidden, 'Deep' + ext), '');
+    await writeFile(path.join(parent, 'Other' + ext), '');
+    await writeFile(path.join(parent, 'Sound Board Pro' + ext), '');
+    await writeFile(path.join(parent, 'Ambiguous' + ext), '');
+    const fullName = 'team/sound-board';
+    const request = { action: 'discover', repos: [fullName, 'team/deep', 'team/aux', 'one/ambiguous', 'two/ambiguous'] };
+    const result = await f.library.request(request);
+    assert.equal(result.truncated, false);
+    assert.equal(result.suggestions.length, 1);
+    const [{ id }] = result.suggestions;
+    assert.deepEqual(result.suggestions[0], { id, name: path.basename(target), fullName, target, kind: 'app' });
+    assert.deepEqual((await f.library.request({ action: 'list' })).apps, []);
+    await assert.rejects(f.library.request({ action: 'launch-linked', id }), { statusCode: 409 });
+    const confirm = { action: 'confirm-link', fullName, id, target: path.join(parent, 'Other' + ext) };
+    await assert.rejects(f.library.request({ ...confirm, fullName: 'team/other' }), { statusCode: 409 });
+    await assert.rejects(f.library.request({ ...confirm, id: target }), { statusCode: 409 });
+    await assert.rejects(f.reload().request(confirm), { statusCode: 409 });
+    const { linkedApp } = await f.library.request(confirm);
+    assert.equal(linkedApp.target, target);
+    assert.deepEqual(f.choices, []);
+    assert.deepEqual(f.opened, []);
+    await assert.rejects(f.library.request(confirm), { statusCode: 409 });
+    assert.deepEqual((await f.library.request(request)).suggestions, []);
+    await f.reload().request({ action: 'launch-linked', id: linkedApp.id });
+    assert.equal(f.opened[0].target, target);
+  });
+}
+
+test('Windows finds desktop shortcuts and per-user programs, rejects a changed target and ignores browser roots', async t => {
+  const f = await fixture(t, 'win32');
+  const shortcut = path.join(f.root, 'Desktop', 'Example.lnk');
+  const executable = path.join(f.root, 'AppData', 'Local', 'Programs', 'Demo', 'Demo.exe');
+  const supplied = path.join(f.root, 'Injected.exe');
+  for (const file of [shortcut, executable, supplied]) {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, 'fixture');
+  }
+  const request = { action: 'discover', repos: ['owner/example', 'owner/demo', 'owner/injected'], locations: [{ directory: f.root }] };
+  const { suggestions } = await f.library.request(request);
+  assert.deepEqual(suggestions.map(item => item.target).sort(), [shortcut, executable].sort());
+  const { id, fullName } = suggestions.find(item => item.target === shortcut);
+  await writeFile(shortcut, 'replacement shortcut');
+  await assert.rejects(f.library.request({ action: 'confirm-link', fullName, id }), /changed/);
+  await assert.rejects(f.library.request({ ...request, repos: Array(2001).fill('owner/app') }), { statusCode: 400 });
+  assert.deepEqual((await f.library.request({ action: 'list' })).apps, []);
+});
+
+test('project suggestions only include runnable folders and preserve the chosen launch profile', async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.root, 'Projects', 'Project.One');
+  const fullName = 'owner/project-one';
+  await mkdir(directory, { recursive: true });
+  await mkdir(path.join(f.root, 'Projects', 'Empty'));
+  await writeFile(path.join(directory, 'package.json'), JSON.stringify({ scripts: { dev: 'dev', start: 'start' } }));
+  const launches = [];
+  const library = f.reload({ installer: { ...f.installer, launch: async input => { launches.push(input); return {}; } } });
+  const { suggestions } = await library.request({ action: 'discover', repos: ['owner/empty', fullName] });
+  assert.equal(suggestions.length, 1);
+  const [{ id, kind }] = suggestions;
+  assert.equal(kind, 'folder');
+  const { linkedApp } = await library.request({ action: 'confirm-link', id, fullName });
+  assert.deepEqual(linkedApp.modes, ['auto', 'dev', 'start', 'production']);
+  assert.deepEqual((await f.reload().request({ action: 'list' })).apps, [linkedApp]);
+  assert.deepEqual((await library.attach([{ fullName }]))[0].linkedApp, linkedApp);
+  assert.deepEqual(launches, []);
+  await library.request({ action: 'launch-linked', id, profile: 'start', directory: f.root });
+  assert.deepEqual(launches, [{ fullName: 'linked/' + id, directory, profile: 'start' }]);
+});
+
+test('backup restores links after restart, preserves profile IDs and never replaces existing choices', async t => {
+  const f = await fixture(t);
+  const old = path.join(f.root, 'Old.app');
+  const current = path.join(f.root, 'Current.app');
+  const directory = path.join(f.root, 'Project');
+  const gone = path.join(f.root, 'Gone.app');
+  for (const target of [old, current, directory, gone]) await mkdir(target);
+  await writeFile(path.join(directory, 'index.html'), '<title>Private fixture text</title>');
+  f.selections.push(old, directory, gone, current);
+  const fullName = 'owner/project';
+  const a = await f.library.request({ action: 'link-app', fullName });
+  const b = await f.library.request({ action: 'link-folder' });
+  const c = await f.library.request({ action: 'link-app', fullName: 'owner/gone' });
+  const { links } = await f.library.request({ action: 'export-links' });
+  assert.equal(links.version, 1);
+  assert.equal(links.items.length, 3);
+  const keyFile = path.join(f.stateRoot, '.link-backup.key');
+  const key = await readFile(keyFile);
+  assert.equal(key.length, 32);
+  if (process.platform !== 'win32') assert.equal((await lstat(keyFile)).mode & 0o777, 0o600);
+  const data = JSON.stringify(links);
+  assert.doesNotMatch(data, /dummy-chat-key|OPENAI_API_KEY|Private fixture text|modes|profile/);
+  assert.equal(data.includes(key.toString('hex')), false);
+  for (const item of [a, b, c]) await f.library.request({ action: 'unlink', id: item.linkedApp.id });
+  await rm(gone, { recursive: true });
+  const replacement = await f.library.request({ action: 'link-app', fullName });
+  const library = f.reload();
+  const result = await library.request({ action: 'restore-links', links: JSON.parse(data) });
+  assert.equal(result.restored, 1);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.needsRelink, true);
+  assert.deepEqual((await library.request({ action: 'list' })).apps, [replacement.linkedApp, b.linkedApp]);
+  assert.equal((await library.request({ action: 'restore-links', links })).restored, 0);
+  assert.equal(f.opened.length, 0);
+});
+
+test('foreign or modified backup paths never become launchable', async t => {
+  const f = await fixture(t, 'win32');
+  const target = path.join(f.root, 'linked.exe');
+  const other = path.join(f.root, 'other.exe');
+  await writeFile(target, 'fixture');
+  await writeFile(other, 'fixture');
+  f.selections.push(target);
+  const { linkedApp } = await f.library.request({ action: 'link-app', fullName: 'team/demo' });
+  const { links } = await f.library.request({ action: 'export-links' });
+  await f.library.request({ action: 'unlink', id: linkedApp.id });
+  const foreign = f.reload({ stateRoot: path.join(f.root, 'other-state') });
+  const restore = { action: 'restore-links', links };
+  assert.equal((await foreign.request(restore)).needsRelink, true);
+  await foreign.request({ action: 'export-links' });
+  assert.equal((await foreign.request(restore)).needsRelink, true);
+  for (const change of [{ target: other }, { id: 'abc' }, { fullName: 'team/other' }, { kind: 'folder' }]) {
+    const modified = { ...links, items: [{ ...links.items[0], ...change }] };
+    const result = await f.library.request({ ...restore, links: modified });
+    assert.equal(result.needsRelink, true);
+    assert.equal(result.restored, 0);
+  }
+  assert.deepEqual((await f.library.request({ action: 'list' })).apps, []);
+  assert.deepEqual((await foreign.request({ action: 'list' })).apps, []);
+  assert.deepEqual(f.opened, []);
+});
+
+test('discovery and signed restoration reject symlinks', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t);
+  const target = path.join(f.root, 'Applications', 'Example.app');
+  const other = path.join(f.root, 'Elsewhere.app');
+  await mkdir(target, { recursive: true });
+  await mkdir(other);
+  f.selections.push(target);
+  const { linkedApp } = await f.library.request({ action: 'link-app', fullName: 'owner/example' });
+  const { links } = await f.library.request({ action: 'export-links' });
+  await f.library.request({ action: 'unlink', id: linkedApp.id });
+  await rm(target, { recursive: true });
+  await symlink(other, target);
+  assert.deepEqual((await f.library.request({ action: 'discover', repos: ['owner/example'] })).suggestions, []);
+  assert.equal((await f.library.request({ action: 'restore-links', links })).needsRelink, true);
+  assert.deepEqual((await f.library.request({ action: 'list' })).apps, []);
+});
+
+test('a stale tab cannot remove or replace a running project link', async t => {
+  const f = await fixture(t);
+  const directory = path.join(f.root, 'site');
+  await mkdir(directory);
+  await writeFile(path.join(directory, 'index.html'), 'Demo');
+  const jobs = [];
+  const library = f.reload({ processManager: { list: () => jobs } });
+  const fullName = 'team/site';
+  f.selections.push(directory, directory);
+  const { linkedApp } = await library.request({ action: 'link-folder', fullName });
+  const unlink = { action: 'unlink', id: linkedApp.id };
+  jobs.push({ key: 'linked/' + linkedApp.id, status: 'starting' });
+  await assert.rejects(library.request(unlink), /Stop this app/);
+  jobs[0].status = 'running';
+  await assert.rejects(library.request({ action: 'link-folder', fullName }), /Stop this app/);
+  assert.equal((await library.request({ action: 'list' })).apps[0].id, linkedApp.id);
+  jobs[0].status = 'stopped';
+  await library.request(unlink);
+  assert.deepEqual((await library.request({ action: 'list' })).apps, []);
 });

@@ -19,7 +19,7 @@ jobs:
         run: |
           while IFS= read -r file; do
             node --check "$file"
-          done < <(git ls-files '*.mjs')
+          done < <(git ls-files '*.mjs' 'assets/*.js')
       - run: bash -n launch-dashboard.command install-macos.command
 
   test:
@@ -61,6 +61,10 @@ jobs:
           bash "$RUNNER_TEMP/checkout with spaces/install-macos.command"
           test -d "$HOME/Applications/Repo Dashboard.app"
           test -f "$HOME/Applications/Repo Dashboard.app/Contents/Resources/dashboard.icns"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/assets/launcher.js"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/assets/launcherSettings.js"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/assets/launcher.css"
+          test -f "$HOME/Library/Application Support/Repo Dashboard/src/processManager.mjs"
           test -f "$HOME/Library/Application Support/Repo Dashboard/src/localRepos.mjs"
           test -f "$HOME/Library/Application Support/Repo Dashboard/src/projectInstall.mjs"
           test -f "$HOME/Library/Application Support/Repo Dashboard/scripts/project-launcher.mjs"
