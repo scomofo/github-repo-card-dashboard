@@ -79,7 +79,8 @@ export async function executeDashboardCommand({ command, repos, githubToken, req
 
   if (safeCommand.action === 'list_failing_repos') {
     const failing = repos.filter((repo) => repo.workflow?.status === 'failure');
-    return markdownResult(formatRepoList('Failing repositories', failing, 'No failing repositories in the dashboard data.'));
+    const text = formatRepoList('Failing repositories', failing, 'No failing repositories in the dashboard data.');
+    return markdownResult([text, workflowCoverage(repos)].filter(Boolean).join('\n'));
   }
 
   if (safeCommand.action === 'list_stale_repos') {
@@ -160,6 +161,15 @@ export async function executeDashboardCommand({ command, repos, githubToken, req
   return markdownResult(helpText());
 }
 
+function workflowCoverage(repos) {
+  const checking = repos.filter((repo) => repo.workflow?.status === 'checking').length;
+  const unavailable = repos.filter((repo) => ['unavailable', 'unknown'].includes(repo.workflow?.status)).length;
+  return [
+    checking ? `Still checking Actions for ${checking} ${checking === 1 ? 'repository' : 'repositories'}.` : '',
+    unavailable ? `Actions status unavailable for ${unavailable} ${unavailable === 1 ? 'repository' : 'repositories'}.` : ''
+  ].filter(Boolean).join(' ');
+}
+
 function overviewText(repos) {
   if (!repos.length) return 'The dashboard has not loaded any repositories yet. Refresh it and ask again.';
   const live = repos.filter((repo) => !repo.isArchived);
@@ -178,6 +188,8 @@ function overviewText(repos) {
     `${failing.length} failing CI · ${prs} open PRs (${review} waiting on review) · ${issues} open issues.`,
     `${commits} commits in the last 30 days across ${active.length} repos pushed this week; ${stale.length} repos stale for ${STALE_DAYS}+ days.`
   ];
+  const coverage = workflowCoverage(repos);
+  if (coverage) lines.push(coverage);
   if (failing.length) lines.push(`Failing: ${failing.slice(0, 5).map((repo) => repo.fullName).join(', ')}${failing.length > 5 ? ', …' : ''}`);
   if (busiest.length) lines.push(`Busiest: ${busiest.map((repo) => `${repo.fullName} (${repo.commits30d})`).join(', ')}`);
   return lines.join('\n');

@@ -133,6 +133,18 @@ test('executeDashboardCommand summarizes failing repositories from dashboard dat
   assert.doesNotMatch(result.text, /scomofo\/docs/);
 });
 
+test('CI answers flag partial coverage while the dashboard is checking Actions', async () => {
+  const pending = [
+    { ...repos[0], workflow: { status: 'checking' } },
+    { ...repos[1], workflow: { status: 'unavailable' } }
+  ];
+  for (const action of ['dashboard_overview', 'list_failing_repos']) {
+    const result = await executeDashboardCommand({ command: { action }, repos: pending });
+    assert.match(result.text, /checking Actions for 1 repository/);
+    assert.match(result.text, /unavailable for 1 repository/);
+  }
+});
+
 test('executeDashboardCommand fetches open pull requests for a repository', async () => {
   const calls = [];
   const result = await executeDashboardCommand({
