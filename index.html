@@ -3474,7 +3474,7 @@
         const body = await response.json();
         if (!response.ok || !body.ok || body.app !== 'repo-dashboard') throw new Error('Local manager unavailable.');
         state.server = { checked: true, online: true, openai: Boolean(body.openai), model: body.model || '',
-          localRepos: Boolean(body.localRepos && body.csrfToken), projectInstall: Boolean(body.projectInstall), localFix: body.capabilities?.localFix === true, csrfToken: body.csrfToken || '', platform: body.platform || '' };
+          localRepos: Boolean(body.localRepos && body.csrfToken), projectInstall: Boolean(body.projectInstall), localFix: body.capabilities?.localFix === true && (body.capabilities?.version || 0) >= 3, csrfToken: body.csrfToken || '', platform: body.platform || '' };
       } catch (error) {
         state.server = { checked: true, online: false, openai: false, model: '', localRepos: false, projectInstall: false, localFix: false, csrfToken: '', platform: '' };
       }
