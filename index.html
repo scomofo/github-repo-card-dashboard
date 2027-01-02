@@ -1298,6 +1298,7 @@
     .local-metric strong { font-size: 18px; }
     .local-metric code, .local-path { font-size: 12px; overflow-wrap: anywhere; }
     .local-toolbar { margin: 0 0 12px; }
+    .local-autofix { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
     .local-help { margin-top: 10px; }
     .local-help summary { cursor: pointer; color: var(--accent-text); width: fit-content; }
     .local-help p { margin: 8px 0 0; }
@@ -1408,6 +1409,10 @@
       <div class="local-toolbar">
         <button id="localScan" type="button" disabled><svg class="icon"><use href="#i-search"/></svg>Scan local status</button>
         <button id="localUpdateAll" class="primary" type="button" disabled><svg class="icon"><use href="#i-refresh"/></svg>Update installed</button>
+        <button id="localFixAll" type="button" disabled><svg class="icon"><use href="#i-zap"/></svg>Fix all</button>
+        <label class="local-autofix" title="After each auto refresh, automatically fix safe local problems: update clean checkouts, rebase diverged history with a backup branch, return detached HEADs to the default branch, and stash-update-restore dirty checkouts. Anything unsafe is skipped and reported.">
+          <input id="localAutoFix" type="checkbox"> Auto-fix on refresh
+        </label>
         <button id="localReconnect" class="ghost hidden" type="button">Reconnect</button>
       </div>
       <p id="localHint" class="local-note">Connect GitHub below to load your repositories.</p>
@@ -1425,7 +1430,9 @@
           Use <strong>Launch app</strong> to run an installed app. For details and source-only actions, choose <strong>Details</strong>.</p>
         <p><strong>Scan local status</strong> checks files on your Mac using the last fetched Git information.
           <strong>Update installed</strong> contacts GitHub and updates clean, eligible checkouts one at a time across your full loaded repo list, refreshing dependencies and launchers for supported apps.
-          Local edits, local commits, and conflicting histories are left for you to resolve in Terminal. Each result appears below.</p>
+          <strong>Fix all</strong> goes further: diverged histories are rebased onto the remote branch (a backup branch is created first, and a conflicting rebase is aborted untouched),
+          detached HEADs return to the default branch, and dirty checkouts are stashed, updated, and restored. Anything that cannot be fixed safely is reported below with your work preserved.
+          Turn on <strong>Auto-fix on refresh</strong> to run that pass automatically after each scheduled refresh. Each result appears below.</p>
         <p>Your browser token reads GitHub data. Private clones and updates use your Mac's existing Git credentials;
           if needed, sign in with <code>gh auth login</code> and run <code>gh auth setup-git</code> in Terminal.</p>
       </details>
@@ -1615,7 +1622,7 @@
       { key: 'all', label: 'All', test: () => true },
       { key: 'pinned', label: 'Pinned', test: (repo) => isPinned(repo.pinId) },
       { key: 'installed', label: 'On this computer', test: (repo) => Boolean(state.local.repos.get(repo.fullName)?.installed) },
-      { key: 'attention', label: 'Needs attention', tone: 'warn', test: (repo) => repo.attention.score > 0 },
+      { key: 'attention', label: 'Needs attention', tone: 'warn', test: (repo) => effectiveAttention(repo).score > 0 },
       { key: 'failing', label: 'Failing CI', tone: 'danger', test: (repo) => repo.workflow.status === 'failure' },
       { key: 'review', label: 'Review needed', tone: 'warn', test: (repo) => repo.reviewNeeded > 0 },
       { key: 'prs', label: 'Open PRs', test: (repo) => repo.openPrs > 0 },
@@ -1628,7 +1635,7 @@
 
     const SORTERS = {
       pushed: (a, b) => timeOf(b.pushedAt) - timeOf(a.pushedAt),
-      attention: (a, b) => b.attention.score - a.attention.score || timeOf(b.pushedAt) - timeOf(a.pushedAt),
+      attention: (a, b) => effectiveAttention(b).score - effectiveAttention(a).score || timeOf(b.pushedAt) - timeOf(a.pushedAt),
       name: (a, b) => a.fullName.localeCompare(b.fullName),
       stars: (a, b) => b.stars - a.stars || timeOf(b.pushedAt) - timeOf(a.pushedAt),
       commits: (a, b) => b.commits30d - a.commits30d || timeOf(b.pushedAt) - timeOf(a.pushedAt),
@@ -1652,6 +1659,7 @@
       quick: 'all',
       density: 'comfortable',
       autoRefresh: 0,
+      autoFix: false,
       theme: 'auto',
       rate: { graphql: null, rest: null },
       warnings: [],
@@ -1673,7 +1681,7 @@
       'drawerBackdrop', 'drawer', 'drawerHead', 'drawerBody', 'chatToggle', 'chatShell', 'chatMode', 'chatClose',
       'chatBody', 'chatSuggestions', 'chatForm', 'chatInput', 'chatSend', 'toast', 'app',
       'localPanel', 'localConnection', 'localRoot', 'localInstalled', 'localReady', 'localScan', 'localUpdateAll',
-      'localReconnect', 'localHint', 'localLauncher', 'localProgress', 'localResults'
+      'localReconnect', 'localHint', 'localLauncher', 'localProgress', 'localResults', 'localFixAll', 'localAutoFix'
     ].forEach((id) => { els[id] = document.getElementById(id); });
 
     let autoRefreshTimer = null;
@@ -1723,6 +1731,8 @@
       els.refreshButton.addEventListener('click', () => refreshData());
       els.localScan.addEventListener('click', () => scanLocalRepos());
       els.localUpdateAll.addEventListener('click', updateInstalledRepos);
+      els.localFixAll.addEventListener('click', () => fixAllRepos());
+      els.localAutoFix.addEventListener('change', () => { state.autoFix = els.localAutoFix.checked; saveSettings(); });
       els.localReconnect.addEventListener('click', () => checkServer());
       els.forgetButton.addEventListener('click', forgetToken);
       els.themeButton.addEventListener('click', cycleTheme);
@@ -1784,6 +1794,13 @@
           event.preventDefault();
           event.stopPropagation();
           if (!localButton.disabled) await runLocalAction(localButton.dataset.localRepo, localButton.dataset.localAction);
+          return;
+        }
+        const rerun = event.target.closest('button[data-rerun-ci]');
+        if (rerun) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!rerun.disabled) await rerunFailedJobs(rerun.dataset.rerunCi, rerun.dataset.runId, rerun);
           return;
         }
         const copy = event.target.closest('[data-copy]');
@@ -1865,6 +1882,7 @@
         if (['comfortable', 'compact'].includes(saved.density)) state.density = saved.density;
         if (SORTERS[saved.sort]) state.sort = saved.sort;
         if ([0, 5, 15, 30].includes(Number(saved.autoRefresh))) state.autoRefresh = Number(saved.autoRefresh);
+        state.autoFix = saved.autoFix === true;
       } catch (error) {
         localStorage.removeItem(STORAGE_SETTINGS);
       }
@@ -1875,13 +1893,15 @@
         theme: state.theme,
         density: state.density,
         sort: state.sort,
-        autoRefresh: state.autoRefresh
+        autoRefresh: state.autoRefresh,
+        autoFix: state.autoFix
       }));
     }
 
     function syncControls() {
       els.sortSelect.value = state.sort;
       els.autoRefreshSelect.value = String(state.autoRefresh);
+      els.localAutoFix.checked = state.autoFix;
       setDensity(state.density, true);
       scheduleAutoRefresh();
     }
@@ -1935,8 +1955,10 @@
       clearInterval(autoRefreshTimer);
       autoRefreshTimer = null;
       if (state.autoRefresh > 0 && state.token) {
-        autoRefreshTimer = setInterval(() => {
-          if (document.visibilityState === 'visible') refreshData();
+        autoRefreshTimer = setInterval(async () => {
+          if (document.visibilityState !== 'visible') return;
+          await refreshData();
+          if (state.autoFix) await fixAllRepos({ quiet: true });
         }, state.autoRefresh * 60 * 1000);
       }
     }
@@ -2278,6 +2300,35 @@
       updateView();
     }
 
+    async function rerunFailedJobs(fullName, runId, button) {
+      if (!state.token || !/^\d+$/.test(String(runId))) return;
+      button.disabled = true;
+      button.textContent = 'Re-running…';
+      try {
+        const response = await fetch(`https://api.github.com/repos/${fullName}/actions/runs/${runId}/rerun-failed-jobs`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${state.token}`, Accept: 'application/vnd.github+json' }
+        });
+        if (response.status === 201) {
+          button.textContent = 'Re-run started';
+          showToast(`Re-running failed jobs for ${fullName}`);
+          setTimeout(() => refreshData(), 4000);
+        } else if (response.status === 403 || response.status === 404) {
+          button.textContent = 'Re-run failed jobs';
+          button.disabled = false;
+          showToast('GitHub refused the re-run. Your token likely needs Actions write access.');
+        } else {
+          button.textContent = 'Re-run failed jobs';
+          button.disabled = false;
+          showToast(`GitHub could not re-run those jobs (${response.status}).`);
+        }
+      } catch {
+        button.textContent = 'Re-run failed jobs';
+        button.disabled = false;
+        showToast('Could not reach GitHub to re-run those jobs.');
+      }
+    }
+
     function normalizeRuns(runs, complete = true) {
       const history = runs.slice(0, 6).map((run) => runTone(run));
       if (!complete) return { status: 'unknown', conclusion: null, text: 'Incomplete Actions results', history };
@@ -2306,6 +2357,7 @@
         number: run.run_number,
         updatedAt: run.updated_at,
         actor: run.actor?.login || run.triggering_actor?.login || '',
+        runId: run.id,
         history
       };
       if (run.status !== 'completed') return { status: 'running', conclusion: null, text: 'Actions running', ...details };
@@ -2321,6 +2373,25 @@
       if (run.conclusion === 'success') return 'ok';
       if (['failure', 'timed_out', 'cancelled', 'startup_failure', 'action_required'].includes(run.conclusion)) return 'danger';
       return 'neutral';
+    }
+
+    // Local checkout problems count toward attention too, so diverged, dirty,
+    // and detached checkouts surface next to failing CI instead of hiding.
+    function localAttention(repo) {
+      const local = state.local.repos.get(repo.fullName);
+      if (!local?.installed) return { score: 0, reasons: [] };
+      if (local.state === 'diverged') return { score: 25, reasons: [{ level: 'warn', text: `Histories diverged (${local.ahead} ahead, ${local.behind} behind) — Fix can rebase` }] };
+      if (local.detached) return { score: 20, reasons: [{ level: 'warn', text: 'Detached HEAD — Fix can return to the default branch' }] };
+      if (local.state === 'dirty') return { score: 10, reasons: [{ level: 'warn', text: 'Local changes — Fix can stash, update, and restore' }] };
+      if (local.state === 'blocked') return { score: 15, reasons: [{ level: 'warn', text: 'Local checkout needs attention' }] };
+      if (local.state === 'behind') return { score: 3, reasons: [{ level: 'info', text: `${local.behind} update${local.behind === 1 ? '' : 's'} available locally` }] };
+      return { score: 0, reasons: [] };
+    }
+
+    function effectiveAttention(repo) {
+      const local = localAttention(repo);
+      const base = repo.attention || { score: 0, reasons: [] };
+      return { score: (base.score || 0) + local.score, reasons: [...(Array.isArray(base.reasons) ? base.reasons : []), ...local.reasons] };
     }
 
     function decorateRepo(repo) {
@@ -2453,7 +2524,7 @@
       const base = baseFiltered();
       const quick = QUICK_FILTERS.find((filter) => filter.key === state.quick) || QUICK_FILTERS[0];
       const repos = base.filter(quick.test).sort(SORTERS[state.sort] || SORTERS.pushed);
-      const attention = repos.filter((repo) => repo.attention.score > 0).sort(SORTERS.attention);
+      const attention = repos.filter((repo) => effectiveAttention(repo).score > 0).sort(SORTERS.attention);
 
       const focused = document.activeElement;
       const focusedGroup = focused?.parentElement;
@@ -2521,7 +2592,7 @@
     function renderSummary(repos) {
       const totals = {
         repos: repos.length,
-        attention: repos.filter((repo) => repo.attention.score > 0).length,
+        attention: repos.filter((repo) => effectiveAttention(repo).score > 0).length,
         failing: repos.filter((repo) => repo.workflow.status === 'failure').length,
         checking: repos.filter((repo) => repo.workflow.status === 'checking').length,
         unavailable: repos.filter((repo) => ['unavailable', 'unknown'].includes(repo.workflow.status)).length,
@@ -2687,7 +2758,7 @@
 
     function renderCard(repo, attentionGrid) {
       const classes = ['card'];
-      if (attentionGrid && repo.attention.score > 0) classes.push('attention');
+      if (attentionGrid && effectiveAttention(repo).score > 0) classes.push('attention');
       if (attentionGrid && repo.workflow.status === 'failure') classes.push('severe');
       const activityBadge = activityBadgeFor(repo);
 
@@ -2723,7 +2794,7 @@
               <div class="stat"><span>${icon('clock')}Push</span><strong title="${escapeAttr(absoluteDate(repo.pushedAt))}">${relativeShort(repo.pushedAt)}</strong></div>
               <div class="stat"><span>${icon('fork')}Branch</span><strong title="${escapeAttr(repo.defaultBranch)}">${escapeHtml(repo.defaultBranch)}</strong></div>
             </div>
-            ${attentionGrid && repo.attention.reasons.length ? `<div class="reasons">${renderReasons(repo)}</div>` : ''}
+            ${attentionGrid && effectiveAttention(repo).reasons.length ? `<div class="reasons">${renderReasons(repo)}</div>` : ''}
             ${!attentionGrid && repo.topics.length ? `<div class="topics">${repo.topics.slice(0, 5).map((topic) => `<span class="topic">${escapeHtml(topic)}</span>`).join('')}</div>` : ''}
           </div>
           <div data-local-view="${escapeAttr(repo.fullName)}">${renderLocalRepo(repo.fullName)}</div>
@@ -2743,7 +2814,7 @@
     }
 
     function renderReasons(repo) {
-      return repo.attention.reasons.map((reason) => `<span class="reason ${reason.level}">${escapeHtml(reason.text)}</span>`).join('');
+      return effectiveAttention(repo).reasons.map((reason) => `<span class="reason ${reason.level}">${escapeHtml(reason.text)}</span>`).join('');
     }
 
     function activityBadgeFor(repo) {
@@ -2813,7 +2884,7 @@
         repo.isTemplate ? `<span class="badge">${icon('layers')}Template</span>` : '',
         repo.license ? `<span class="badge" title="License">${escapeHtml(repo.license)}</span>` : '',
         activityBadgeFor(repo),
-        repo.attention.score > 0 ? `<span class="badge warn" title="Attention score ${repo.attention.score}">${icon('alert')}Needs attention</span>` : ''
+        effectiveAttention(repo).score > 0 ? `<span class="badge warn" title="Attention score ${effectiveAttention(repo).score}">${icon('alert')}Needs attention</span>` : ''
       ].filter(Boolean).join('');
 
       els.drawerHead.innerHTML = `
@@ -2829,7 +2900,7 @@
       const sections = [];
       sections.push(`<div class="drawer-section"><h4>On this computer</h4><div data-local-view="${escapeAttr(repo.fullName)}" data-local-detail="true">${renderLocalRepo(repo.fullName, true)}</div></div>`);
 
-      if (repo.attention.reasons.length) {
+      if (effectiveAttention(repo).reasons.length) {
         sections.push(`
           <div class="drawer-section">
             <h4>Why it needs attention</h4>
@@ -2865,6 +2936,8 @@
               ${renderRunHistory(workflow.history)}
             </a>
           ` : `<div class="stat"><strong style="font-weight:500;color:var(--muted)">${escapeHtml(workflow.text)} on ${escapeHtml(repo.defaultBranch)}.</strong></div>`}
+          ${workflow.status === 'failure' && workflow.runId ? `<div class="local-buttons" style="margin-top:8px"><button type="button" data-rerun-ci="${escapeAttr(repo.fullName)}" data-run-id="${Number(workflow.runId)}">Re-run failed jobs</button></div>
+          <p class="local-note">Re-running uses your GitHub token, which needs Actions write access; a read-only token will be refused by GitHub.</p>` : ''}
         </div>
       `);
 
@@ -2990,6 +3063,11 @@
       return Boolean(repo?.installed && !repo.dirty && !repo.ahead && ['ready', 'behind'].includes(repo.state));
     }
 
+    // States the automatic fix pass can safely resolve on its own.
+    function canFixLocal(repo) {
+      return Boolean(repo?.installed && (repo.detached || ['dirty', 'diverged', 'behind'].includes(repo.state)));
+    }
+
     function canInstallLocal(repo) {
       return Boolean(repo && (repo.state === 'not-installed' || repo.installed && repo.state !== 'blocked' && repo.project?.supported));
     }
@@ -3027,6 +3105,11 @@
       els.localScan.disabled = !available || busy;
       els.localScan.innerHTML = `${icon('search')}${state.local.scanning ? 'Scanning…' : 'Scan local status'}`;
       els.localUpdateAll.disabled = !available || !state.local.gitAvailable || busy || !eligible.length;
+      const fixable = installed.filter(canFixLocal);
+      els.localFixAll.disabled = !available || !state.local.gitAvailable || busy || !fixable.length;
+      els.localFixAll.innerHTML = `${icon('zap')}${state.local.bulk ? 'Fixing…' : 'Fix all'}${fixable.length && !state.local.bulk ? ` (${fixable.length})` : ''}`;
+      els.localFixAll.setAttribute('aria-busy', state.local.bulk ? 'true' : 'false');
+      els.localAutoFix.disabled = !available;
       els.localUpdateAll.innerHTML = `${icon('refresh')}${state.local.bulk ? 'Updating installed…' : 'Update installed'}${eligible.length && !state.local.bulk ? ` (${eligible.length})` : ''}`;
       els.localReconnect.classList.toggle('hidden', available || !state.server.checked);
       els.localReconnect.disabled = busy;
@@ -3084,9 +3167,13 @@
           ${repo?.project?.ready && action !== 'launch' ? button('launch', 'Launch app', canLaunch) : ''}
           ${repo?.installed ? `${button('open', openerLabels[0], canOpen)}${button('terminal', openerLabels[1], canOpen)}` : ''}
           ${detail ? button(repo?.installed ? 'update' : 'clone', repo?.installed ? 'Update source only' : 'Download source only', canAct && (repo?.installed ? canUpdateLocal(repo) : repo?.state === 'not-installed')) : ''}
+          ${canFixLocal(repo) ? button('fix', 'Fix automatically', canAct) : ''}
           ${repo?.state === 'dirty' ? button('stash', 'Stash changes', canAct) : ''}
+          ${repo?.stashCount ? button('stash-pop', `Restore stash (${repo.stashCount})`, canAct && !repo.dirty) : ''}
         </div>
-        ${repo?.state === 'dirty' ? '<p class="local-note">Stash shelves your local edits and untracked files so the checkout is clean enough to update. Restore them later with <code>git stash pop</code> in Terminal.</p>' : ''}
+        ${repo?.state === 'dirty' ? '<p class="local-note">Fix automatically stashes your local edits, updates, then restores them. Stash changes shelves them until you choose Restore stash.</p>' : ''}
+        ${repo?.state === 'diverged' ? '<p class="local-note">Fix automatically rebases your local commits onto the remote branch, creating a backup branch first. A conflicting rebase is aborted with nothing changed.</p>' : ''}
+        ${repo?.detached ? '<p class="local-note">Fix automatically returns to the default branch, preserving anything at risk on a rescue branch first.</p>' : ''}
         ${repo?.project?.ready && !canUpdateLocal(repo) ? '<p class="local-note">Launch uses your current checkout. Resolve local changes or branch history before updating.</p>' : ''}
         ${detail ? '<p class="local-note" style="margin:10px 0 0">Install and Update app run package scripts. Supported apps get a launcher in ~/Applications/Repo Apps. Source-only actions do not install dependencies.</p>' : ''}
       </div>`;
@@ -3177,7 +3264,7 @@
     }
 
     async function runLocalAction(fullName, action, { bulk = false } = {}) {
-      if (!state.repos.some((repo) => repo.fullName === fullName) || !['clone', 'update', 'install', 'update-app', 'launch', 'open', 'terminal', 'stash', 'repair-lockfile'].includes(action)) return false;
+      if (!state.repos.some((repo) => repo.fullName === fullName) || !['clone', 'update', 'install', 'update-app', 'launch', 'open', 'terminal', 'stash', 'stash-pop', 'fix', 'repair-lockfile'].includes(action)) return false;
       if (!localManagerReady() || state.local.pending.has(fullName) || state.local.scanning || state.local.bulk && !bulk) return false;
       if (['install', 'update-app', 'launch', 'repair-lockfile'].includes(action) && !state.server.projectInstall) {
         els.localProgress.textContent = 'Restart or reinstall Repo Dashboard to enable app installation.';
@@ -3186,11 +3273,13 @@
       const local = state.local.repos.get(fullName);
       if (action === 'clone' && local?.state !== 'not-installed' || ['update', 'update-app'].includes(action) && !canUpdateLocal(local)) return false;
       if (action === 'stash' && local?.state !== 'dirty') return false;
+      if (action === 'fix' && !canFixLocal(local)) return false;
+      if (action === 'stash-pop' && (!local?.stashCount || local.dirty)) return false;
       if (action === 'install' && !canInstallLocal(local)) return false;
       if (action === 'launch' && !canLaunchLocal(local)) return false;
       state.local.pending.add(fullName);
       if (action === 'launch') state.local.launchMessages.set(fullName, 'Starting…');
-      const actionVerb = { clone: 'Downloading source for', update: 'Updating source for', install: 'Installing app and dependencies for', 'update-app': 'Updating app and dependencies for', launch: 'Launching', stash: 'Stashing local changes for', 'repair-lockfile': 'Repairing the lockfile for' }[action] || 'Opening';
+      const actionVerb = { clone: 'Downloading source for', update: 'Updating source for', install: 'Installing app and dependencies for', 'update-app': 'Updating app and dependencies for', launch: 'Launching', stash: 'Stashing local changes for', 'stash-pop': 'Restoring stashed changes for', fix: 'Fixing', 'repair-lockfile': 'Repairing the lockfile for' }[action] || 'Opening';
       if (!bulk) els.localProgress.textContent = `${actionVerb} ${fullName}… Keep this window open until the result appears.`;
       renderLocalViews();
       let success = false;
@@ -3229,7 +3318,7 @@
         localResult(fullName, error.message, false);
       } finally {
         if (logTimer) { clearInterval(logTimer); logTimer = null; await pollLog(); }
-        if (localManagerReady() && ['clone', 'update', 'install', 'update-app', 'stash'].includes(action)) {
+        if (localManagerReady() && ['clone', 'update', 'install', 'update-app', 'stash', 'stash-pop', 'fix'].includes(action)) {
           try { await readLocalStatus([fullName]); }
           catch (error) { localResult(fullName, `Could not refresh local status: ${error.message}`, false); }
         }
@@ -3279,6 +3368,42 @@
       } finally {
         state.local.bulk = false;
         renderLocalViews();
+      }
+    }
+
+    // One pass over every checkout with a safely fixable local problem.
+    // Each repo is fixed independently; failures are reported, never fatal
+    // to the rest of the pass, and local work is preserved either way.
+    async function fixAllRepos({ quiet = false } = {}) {
+      if (!localManagerReady() || state.local.bulk || state.local.scanning || state.local.pending.size) return;
+      state.local.bulk = true;
+      if (!quiet) els.localResults.replaceChildren();
+      els.localProgress.textContent = 'Checking which checkouts can be fixed automatically…';
+      renderLocalViews();
+      let fixed = 0;
+      let failed = 0;
+      try {
+        const names = state.repos.map((repo) => repo.fullName);
+        const statuses = await readLocalStatus(names);
+        const fixable = statuses.filter(canFixLocal);
+        if (!fixable.length) {
+          els.localProgress.textContent = 'Nothing to fix: every downloaded checkout is clean and current.';
+          return;
+        }
+        for (let i = 0; i < fixable.length; i++) {
+          els.localProgress.textContent = `Fixing ${i + 1} of ${fixable.length}: ${fixable[i].fullName}. Keep this window open.`;
+          if (await runLocalAction(fixable[i].fullName, 'fix', { bulk: true })) fixed++;
+          else failed++;
+          if (!localManagerReady()) break;
+        }
+        els.localProgress.textContent = `Fix pass finished: ${fixed} fixed, ${failed} need attention. Local work was preserved in every case.`;
+      } catch (error) {
+        els.localProgress.textContent = error.message;
+        localResult('', error.message, false);
+      } finally {
+        state.local.bulk = false;
+        renderLocalViews();
+        render();
       }
     }
 
@@ -3426,7 +3551,7 @@
         isArchived: repo.isArchived,
         isPrivate: repo.isPrivate,
         activity: repo.activity,
-        attentionScore: repo.attention.score,
+        attentionScore: effectiveAttention(repo).score,
         prs: repo.prs
       }));
     }

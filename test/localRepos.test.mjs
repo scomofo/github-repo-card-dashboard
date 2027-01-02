@@ -545,3 +545,72 @@ test('stash refuses clean checkouts and blocked repositories', async (t) => {
   await assert.rejects(f.manager.runAction({ fullName, action: 'stash' }), /already clean/);
   await assert.rejects(f.manager.runAction({ fullName, action: 'bogus' }), { statusCode: 400 });
 });
+
+test('fix rebases diverged history onto the remote with a backup branch', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  await writeFile(path.join(f.checkout, 'local.txt'), 'local work\n');
+  await git(f.checkout, 'add', 'local.txt');
+  await git(f.checkout, 'commit', '-m', 'Local commit');
+  await f.push('remote version\n');
+  await git(f.checkout, 'fetch', 'origin');
+  assert.equal((await f.status()).state, 'diverged');
+  const result = await f.manager.runAction({ fullName, action: 'fix' });
+  assert.match(result.message, /rebased 1 local commit/);
+  assert.match(result.message, /backup: dashboard\/backup-main-/);
+  assert.equal(result.repo.state, 'ahead');
+  assert.equal((await readFile(path.join(f.checkout, 'README.md'), 'utf8')).replaceAll('\r\n', '\n'), 'remote version\n');
+  assert.equal((await readFile(path.join(f.checkout, 'local.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'local work\n');
+  const branches = await git(f.checkout, 'branch', '--list', 'dashboard/backup-*');
+  assert.match(branches, /dashboard\/backup-main-/);
+});
+
+test('fix aborts a conflicting rebase and preserves the checkout', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  await writeFile(path.join(f.checkout, 'README.md'), 'local rewrite\n');
+  await git(f.checkout, 'add', 'README.md');
+  await git(f.checkout, 'commit', '-m', 'Local rewrite');
+  const before = await git(f.checkout, 'rev-parse', 'HEAD');
+  await f.push('remote rewrite\n');
+  await assert.rejects(f.manager.runAction({ fullName, action: 'fix' }), /hit conflicts, so it was aborted/);
+  assert.equal(await git(f.checkout, 'rev-parse', 'HEAD'), before);
+  assert.equal((await readFile(path.join(f.checkout, 'README.md'), 'utf8')).replaceAll('\r\n', '\n'), 'local rewrite\n');
+});
+
+test('fix stashes dirty work, updates, and restores it', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  await f.push('next version\n');
+  await writeFile(path.join(f.checkout, 'notes.txt'), 'keep me\n');
+  const result = await f.manager.runAction({ fullName, action: 'fix' });
+  assert.match(result.message, /stashed local changes, fast-forwarded 1 commit, restored local changes/);
+  assert.equal((await readFile(path.join(f.checkout, 'README.md'), 'utf8')).replaceAll('\r\n', '\n'), 'next version\n');
+  assert.equal((await readFile(path.join(f.checkout, 'notes.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'keep me\n');
+  assert.equal(result.repo.stashCount, 0);
+});
+
+test('fix returns a detached HEAD to the default branch', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  await git(f.checkout, 'checkout', '--detach', 'HEAD');
+  const detached = await f.status();
+  assert.equal(detached.detached, true);
+  assert.equal(detached.state, 'blocked');
+  const result = await f.manager.runAction({ fullName, action: 'fix' });
+  assert.match(result.message, /returned to main/);
+  assert.equal(result.repo.branch, 'main');
+  assert.equal(result.repo.detached, false);
+});
+
+test('stash-pop restores the newest dashboard stash', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  await writeFile(path.join(f.checkout, 'README.md'), 'my unfinished work\n');
+  await f.manager.runAction({ fullName, action: 'stash' });
+  assert.equal((await f.status()).stashCount, 1);
+  const result = await f.manager.runAction({ fullName, action: 'stash-pop' });
+  assert.match(result.message, /Restored stashed changes/);
+  assert.equal((await readFile(path.join(f.checkout, 'README.md'), 'utf8')).replaceAll('\r\n', '\n'), 'my unfinished work\n');
+  await assert.rejects(f.manager.runAction({ fullName, action: 'stash-pop' }), /No stashed changes/);
+});

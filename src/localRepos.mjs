@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createProjectInstaller, ProjectInstallError, withoutDashboardPort } from './projectInstall.mjs';
 import { writeDiagnosticLog } from './diagnostics.mjs';
 import { dashboardProjectsRoot, isWindowsReservedName } from './platformPaths.mjs';
-const ACTIONS = new Set(['clone', 'update', 'open', 'terminal', 'install', 'update-app', 'launch', 'stash', 'repair-lockfile']);
+const ACTIONS = new Set(['clone', 'update', 'open', 'terminal', 'install', 'update-app', 'launch', 'stash', 'stash-pop', 'fix', 'repair-lockfile']);
 const LOG_TAIL_BYTES = 64 * 1024;
 // Conventional favicon/logo locations, checked in order. SVG first: it scales
 // cleanly to card size. Only these relative paths are ever served as icons.
@@ -170,6 +170,8 @@ const FAILURE_STAGES = Object.freeze({
   origin: 'checking repository origin',
   revision: 'inspecting repository history',
   stash: 'stashing local changes',
+  rebase: 'rebasing local commits onto the remote branch',
+  checkout: 'switching branches',
   'local-files': 'accessing local repository files',
   install: 'preparing app installation',
   launch: 'opening the app launcher',
@@ -177,7 +179,8 @@ const FAILURE_STAGES = Object.freeze({
 
 function gitStage(args) {
   return ({ '--version': 'git-version', 'ls-remote': 'remote-url', clone: 'clone', fetch: 'fetch', merge: 'merge',
-    status: 'status', config: 'config', remote: 'origin', 'rev-parse': 'revision', stash: 'stash' })[args[0]] || 'local-files';
+    status: 'status', config: 'config', remote: 'origin', 'rev-parse': 'revision', stash: 'stash',
+    rebase: 'rebase', checkout: 'checkout', switch: 'checkout', branch: 'checkout' })[args[0]] || 'local-files';
 }
 
 /** Classify untrusted subprocess diagnostics without exposing their content.
@@ -324,7 +327,7 @@ export function createLocalRepoManager({
   }
 
   async function inspect(fullName) {
-    const base = { fullName, path: repoPath(fullName), installed: false, state: 'not-installed', branch: null, dirty: false, ahead: 0, behind: 0, project: null, icon: false, message: 'Source has not been downloaded to this computer.' };
+    const base = { fullName, path: repoPath(fullName), installed: false, state: 'not-installed', branch: null, dirty: false, detached: false, stashCount: 0, ahead: 0, behind: 0, project: null, icon: false, message: 'Source has not been downloaded to this computer.' };
     try {
       if (!await locationExists(fullName)) return base;
       base.installed = true;
@@ -340,14 +343,17 @@ export function createLocalRepoManager({
       const header = (name) => records.find((record) => record.startsWith(`# branch.${name} `))?.slice(name.length + 10);
       const head = header('head');
       base.branch = head === '(detached)' ? null : head || null;
+      base.detached = head === '(detached)';
       base.dirty = records.some((record) => !record.startsWith('# '));
+      const stashes = await git(['stash', 'list'], directory, { allowedFailure: true });
+      base.stashCount = stashes ? stashes.split('\n').filter(Boolean).length : 0;
       const counts = /^\+(\d+) -(\d+)$/.exec(header('ab') || '');
       if (counts) { base.ahead = Number(counts[1]); base.behind = Number(counts[2]); }
-      if (head === '(detached)') return { ...base, state: 'blocked', message: 'Detached HEAD. Select a branch in Terminal before updating.' };
+      if (head === '(detached)') return { ...base, state: 'blocked', message: 'Detached HEAD. Use Fix to return to the default branch (local work is preserved on a rescue branch first).' };
       if (header('oid') === '(initial)') return { ...base, state: 'blocked', message: 'This repository has no local commits yet. Create or fetch its first branch in Terminal.' };
-      if (base.dirty) return { ...base, state: 'dirty', message: 'Local changes or untracked files need attention. Commit or move them in Terminal before updating.' };
+      if (base.dirty) return { ...base, state: 'dirty', message: 'Local changes or untracked files need attention. Use Fix to stash, update, and restore them automatically.' };
       await upstream(directory, base.branch);
-      if (base.ahead && base.behind) return { ...base, state: 'diverged', message: 'Local and remote history have diverged. Resolve this in Terminal; your commits will be preserved.' };
+      if (base.ahead && base.behind) return { ...base, state: 'diverged', message: 'Local and remote history have diverged. Use Fix to rebase your commits onto the remote branch (a backup branch is created first).' };
       if (base.behind) return { ...base, state: 'behind', message: `${base.behind} incoming commit${base.behind === 1 ? '' : 's'} in the last fetched Git data.` };
       if (base.ahead) return { ...base, state: 'ahead', message: `${base.ahead} local commit${base.ahead === 1 ? '' : 's'} preserved. Update can check for incoming changes.` };
       return { ...base, state: 'ready', message: 'Clean checkout. Update checks GitHub for new commits.' };
@@ -443,7 +449,140 @@ export function createLocalRepoManager({
     await git(['stash', 'push', '--include-untracked', '--message', `Repo Dashboard stash ${new Date().toISOString()}`], directory);
     const after = await inspect(fullName);
     if (after.dirty) throw new LocalRepoError('Stash did not clear all local changes. Inspect the remaining files in Terminal.', 409);
-    return `Stashed local changes in ${fullName}. Restore them later with 'git stash pop' in Terminal.`;
+    return `Stashed local changes in ${fullName}. Restore them with the Restore stash button, or 'git stash pop' in Terminal.`;
+  }
+
+  async function stashPopRepository(fullName) {
+    const directory = await verifyRepository(fullName);
+    const list = await git(['stash', 'list', '--format=%gd %s'], directory, { allowedFailure: true });
+    const entries = (list || '').split('\n').filter(Boolean);
+    if (!entries.length) throw new LocalRepoError('No stashed changes to restore.', 409);
+    // Prefer the newest dashboard stash; fall back to the newest stash overall.
+    const entry = entries.find((line) => line.includes('Repo Dashboard stash')) || entries[0];
+    const ref = entry.split(' ')[0];
+    try {
+      await git(['stash', 'pop', ref], directory);
+    } catch (error) {
+      // A conflicting pop keeps the stash entry, so nothing is lost.
+      throw new LocalRepoError('Restoring the stash hit conflicts with the current checkout. The stash was kept; resolve the conflicted files in Terminal, then drop the stash when done.', 409, { cause: error });
+    }
+    return `Restored stashed changes in ${fullName}.`;
+  }
+
+  async function fetchUpstream(directory, branch) {
+    const target = await upstream(directory, branch);
+    await git(['fetch', '--no-tags', '--no-recurse-submodules', '--upload-pack=git-upload-pack', 'origin', `+${target.remoteRef}:${target.tracking}`], directory);
+    return target;
+  }
+
+  /** Rebase local commits onto the fetched upstream. A timestamped backup
+   * branch always points at the pre-rebase tip, and a conflicting rebase is
+   * aborted so the checkout returns exactly to its previous state. */
+  async function rebaseOntoUpstream(fullName, directory, branch, tracking) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const backup = `dashboard/backup-${branch.replace(/[^a-z\d._/-]/gi, '-')}-${stamp}`;
+    await git(['branch', backup, 'HEAD'], directory);
+    try {
+      await git(['rebase', '--no-autostash', tracking], directory);
+    } catch (error) {
+      await git(['rebase', '--abort'], directory, { allowedFailure: true });
+      throw new LocalRepoError(
+        `Automatic rebase of ${fullName} hit conflicts, so it was aborted and nothing changed. Your commits are preserved on branch ${branch} and backup ${backup}; resolve the rebase in Terminal.`,
+        409, { cause: error });
+    }
+    return backup;
+  }
+
+  async function defaultBranch(directory) {
+    const head = await git(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], directory, { allowedFailure: true });
+    const name = head?.replace('refs/remotes/origin/', '');
+    if (name && !name.includes('\n')) return name;
+    for (const candidate of ['main', 'master']) {
+      if (await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${candidate}`], directory, { allowedFailure: true })) return candidate;
+    }
+    return null;
+  }
+
+  /** One safe automatic fix pass for a checkout, whatever state it is in:
+   * detached HEAD returns to the default branch (rescue branch first when
+   * there is anything to lose), dirty work is stashed, updated and restored,
+   * diverged history is rebased with a backup branch, and a clean checkout
+   * fast-forwards. Anything that cannot be done safely stops with the
+   * checkout preserved and a message saying what remains. */
+  async function fixRepository(fullName) {
+    const directory = await verifyRepository(fullName);
+    const steps = [];
+    let current = await inspect(fullName);
+
+    if (current.detached) {
+      const target = await defaultBranch(directory);
+      if (!target) throw new LocalRepoError('Detached HEAD, and the default branch could not be determined. Select a branch in Terminal.');
+      const head = await git(['rev-parse', 'HEAD'], directory);
+      const onDefault = await git(['merge-base', '--is-ancestor', 'HEAD', `refs/remotes/origin/${target}`], directory, { allowedFailure: true }) !== null
+        || head === await git(['rev-parse', `refs/remotes/origin/${target}`], directory, { allowedFailure: true });
+      if (current.dirty || !onDefault) {
+        const rescue = `dashboard/rescue-${head.slice(0, 7)}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
+        await git(['branch', rescue, 'HEAD'], directory);
+        steps.push(`preserved the detached state on ${rescue}`);
+      }
+      if (current.dirty) {
+        await stashRepository(fullName);
+        steps.push('stashed local changes');
+      }
+      await git(['checkout', target], directory);
+      steps.push(`returned to ${target}`);
+      current = await inspect(fullName);
+      if (steps.includes('stashed local changes')) {
+        try {
+          await stashPopRepository(fullName);
+          steps.push('restored local changes');
+        } catch (error) {
+          return `Fixed ${fullName}: ${steps.join(', ')}. Restoring the stash needs attention: ${error.message}`;
+        }
+        current = await inspect(fullName);
+      }
+    }
+
+    if (current.state === 'blocked') throw new LocalRepoError(current.message);
+
+    let stashed = false;
+    if (current.dirty) {
+      await stashRepository(fullName);
+      stashed = true;
+      steps.push('stashed local changes');
+      current = await inspect(fullName);
+    }
+
+    try {
+      if (!current.branch) throw new LocalRepoError(current.message);
+      const target = await fetchUpstream(directory, current.branch);
+      current = await inspect(fullName);
+      if (current.ahead && current.behind) {
+        const backup = await rebaseOntoUpstream(fullName, directory, current.branch, target.tracking);
+        steps.push(`rebased ${current.ahead} local commit${current.ahead === 1 ? '' : 's'} onto origin/${current.branch} (backup: ${backup})`);
+      } else if (current.behind) {
+        await git(['merge', '--ff-only', '--no-edit', '--no-autostash', '--no-squash', '--no-overwrite-ignore', target.tracking], directory);
+        steps.push(`fast-forwarded ${current.behind} commit${current.behind === 1 ? '' : 's'}`);
+      } else {
+        steps.push(current.ahead ? 'already up to date; local commits preserved' : 'already up to date');
+      }
+    } catch (error) {
+      if (stashed) {
+        // Put the user's work back before reporting the failure.
+        await stashPopRepository(fullName).catch(() => {});
+      }
+      throw error;
+    }
+
+    if (stashed) {
+      try {
+        await stashPopRepository(fullName);
+        steps.push('restored local changes');
+      } catch (error) {
+        return `Fixed ${fullName}: ${steps.join(', ')}. Restoring the stash needs attention: ${error.message}`;
+      }
+    }
+    return `Fixed ${fullName}: ${steps.join(', ')}.`;
   }
 
   async function excludeGeneratedDependencies(directory) {
@@ -476,7 +615,7 @@ export function createLocalRepoManager({
 
   async function runAction({ fullName, action } = {}) {
     validateFullName(fullName);
-    if (!ACTIONS.has(action)) throw new LocalRepoError('Choose install, update app, launch, download source, update source, stash, repair lockfile, Finder, or Terminal.', 400);
+    if (!ACTIONS.has(action)) throw new LocalRepoError('Choose install, update app, launch, download source, update source, fix, stash, restore stash, repair lockfile, Finder, or Terminal.', 400);
     const key = fullName.toLowerCase();
     if (locks.has(key)) throw new LocalRepoError('An operation is already running for this repository. Wait for it to finish.');
     locks.add(key);
@@ -513,6 +652,12 @@ export function createLocalRepoManager({
       } else if (action === 'stash') {
         stage = 'stash';
         message = await stashRepository(fullName);
+      } else if (action === 'stash-pop') {
+        stage = 'stash';
+        message = await stashPopRepository(fullName);
+      } else if (action === 'fix') {
+        stage = 'rebase';
+        message = await fixRepository(fullName);
       } else if (action === 'repair-lockfile') {
         await verifyRepository(fullName);
         stage = 'install';

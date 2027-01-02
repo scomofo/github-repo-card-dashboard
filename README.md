@@ -46,7 +46,10 @@ Choose **Details** to inspect a repository without installing or updating it. Th
 | **Update app** | Fetches from GitHub, fast-forwards an eligible checkout on its matching upstream branch, and refreshes project setup. |
 | **Launch app** | Starts the installed project's launch command in Terminal (macOS) or a new console window (Windows). |
 | **Update installed** | Updates eligible repositories in sequence and reports the result for each. |
-| **Stash changes** | Shelves local edits and untracked files when you choose it. After a batch update skips dirty checkouts, **Stash it/them and update** offers to stash those changes and retry their updates. |
+| **Fix automatically / Fix all** | One safe fix pass per checkout (or every fixable checkout): diverged history is rebased onto the remote branch with a backup branch created first, a detached HEAD returns to the default branch, and dirty work is stashed, updated, and restored. Anything that cannot be fixed safely stops with the checkout preserved and a message saying what remains. |
+| **Auto-fix on refresh** | Optional toggle: runs the Fix all pass automatically after each scheduled auto refresh. |
+| **Stash changes / Restore stash** | Shelves local edits and untracked files when you choose it, and restores the newest dashboard stash from the card. After a batch update skips dirty checkouts, **Stash it/them and update** offers to stash those changes and retry their updates. |
+| **Re-run failed jobs** | In a repository's Details, re-runs the failed jobs of a failing workflow through the GitHub API (needs a token with Actions write access). |
 | **Scan local status** | Refreshes local checkout status. |
 | **Explorer / Finder** | Opens the installed repository's folder in Explorer (Windows) or Finder (macOS). |
 | **Command Prompt / Terminal** | Opens a terminal rooted at the installed repository's folder. |
@@ -61,7 +64,7 @@ Static sites run through a local server. A build-free site can also have a `pack
 
 Project setup records and install logs live in `~/Library/Application Support/Repo Dashboard Projects/OWNER/` on macOS and `%APPDATA%\Repo Dashboard Projects\OWNER\` on Windows, outside both your checkouts and the dashboard runtime. Reinstalling the dashboard preserves these records and the project launchers. While an install or update-app runs, the dashboard streams the install log live in the results list below the progress message.
 
-Updates stop when there are local changes, a conflicting destination, an unexpected origin, a detached branch, or a missing/mismatched upstream. The dashboard never force-pulls, resets, or deletes a checkout. Local changes are stashed only when you choose **Stash changes** or **Stash it/them and update**. Stashing shelves tracked edits and untracked files; restore them later with `git stash pop` in Terminal or Command Prompt.
+Plain updates stop when there are local changes, a conflicting destination, an unexpected origin, a detached branch, or a missing/mismatched upstream. **Fix automatically** handles the recoverable cases: it rebases diverged history (creating a `dashboard/backup-…` branch first, and aborting untouched on conflict), returns a detached HEAD to the default branch (preserving anything at risk on a `dashboard/rescue-…` branch), and stashes dirty work, updates, and restores it. The dashboard never force-pulls, resets, or deletes a checkout. Stashing shelves tracked edits and untracked files; restore them with **Restore stash** or `git stash pop` in Terminal or Command Prompt.
 
 Project install scripts can create or change files; those changes may need attention before the next update. If dependency setup fails after a successful Git update, the fetched code remains in place and setup can be retried. Status counts describe the repositories currently loaded into the dashboard. An update fetches before checking whether remote commits are available; a scan alone does not fetch every repository.
 
