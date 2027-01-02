@@ -31,7 +31,7 @@ set "HEALTH_URL=http://127.0.0.1:%PORT%/api/health"
 rem If an older dashboard server is still running, it would serve the new
 rem page from disk with an old backend and new actions would silently fail.
 rem Stop it first so this launch always runs the current code.
-powershell -NoProfile -Command "try { $h = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 '%HEALTH_URL%'; if ($h.app -eq 'repo-dashboard' -and $h.pid) { $proc = Get-Process -Id $h.pid -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -eq 'node') { Write-Host 'Restarting the running Repo Dashboard server so it uses the current code...'; Stop-Process -Id $h.pid; Start-Sleep -Seconds 2 } } } catch {}"
+powershell -NoProfile -Command "try { $h = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 '%HEALTH_URL%'; if ($h.app -eq 'repo-dashboard') { $ids = @(); if ($h.pid) { $ids += $h.pid }; $ids += (Get-NetTCPConnection -LocalPort %PORT% -State Listen -ErrorAction SilentlyContinue).OwningProcess; foreach ($id in ($ids | Select-Object -Unique)) { $proc = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -eq 'node') { Write-Host 'Restarting the running Repo Dashboard server so it uses the current code...'; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }; Start-Sleep -Seconds 2 } } catch { Write-Host 'Could not check for a running dashboard server; continuing.' }"
 
 start "Repo Dashboard" node server.mjs
 
