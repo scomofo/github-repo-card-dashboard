@@ -470,7 +470,15 @@ export function createLocalRepoManager({
       } catch (error) {
         // Nothing stashable (for example only nested checkouts remain) is
         // not a failure; the inspect below decides whether we are clean.
-        if (!/no local changes/i.test(error.cause?.stderr || error.message)) throw error;
+        const diagnostic = error.cause?.stderr || '';
+        if (/no local changes/i.test(diagnostic)) return;
+        // Name Git's actual reason (first line only) instead of a generic
+        // failure, so the next step is obvious without opening a terminal.
+        const reason = diagnostic.split('\n').map((line) => line.trim()).find(Boolean);
+        if (reason) {
+          throw new LocalRepoError(`Stashing local changes failed: ${reason.replace(/^error:\s*/i, '')}`, 409, { cause: error });
+        }
+        throw error;
       }
     };
     await pushStash();

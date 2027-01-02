@@ -67,7 +67,7 @@ export function createDashboardServer({ localManager = createLocalRepoManager() 
       if (request.method === 'GET' && request.url === '/api/health') {
         sendJson(response, 200, {
           ok: true, app: 'repo-dashboard', localRepos: true, projectInstall: true, csrfToken,
-          capabilities: { localFix: true, version: 4 }, startedAt: serverStartedAt,
+          capabilities: { localFix: true, version: 5 }, startedAt: serverStartedAt,
           platform: process.platform, pid: process.pid, runtime: root,
           openai: Boolean(openaiApiKey), model: openaiApiKey ? openaiModel : ''
         });
