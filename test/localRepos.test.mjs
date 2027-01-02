@@ -629,3 +629,33 @@ test('fix returns a dirty detached HEAD to the default branch with work restored
   assert.equal(result.repo.branch, 'main');
   assert.equal((await readFile(path.join(f.checkout, 'notes.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'keep me\n');
 });
+
+test('a nested checkout inside the repo does not count as dirty work', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  const nested = path.join(f.checkout, 'demo');
+  await mkdir(nested, { recursive: true });
+  await git(nested, 'init', '--initial-branch=main');
+  await writeFile(path.join(nested, 'inner.txt'), 'inner\n');
+  const entry = await f.status();
+  assert.equal(entry.dirty, false);
+  assert.deepEqual(entry.nestedRepos, ['demo']);
+  assert.equal(entry.state, 'ready');
+  await f.push('next version\n');
+  const result = await f.manager.runAction({ fullName, action: 'update' });
+  assert.match(result.message, /fast-forward/);
+  assert.equal((await readFile(path.join(nested, 'inner.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'inner\n');
+});
+
+test('fix updates a dirty repo that also contains a nested checkout', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  const nested = path.join(f.checkout, 'demo');
+  await mkdir(nested, { recursive: true });
+  await git(nested, 'init', '--initial-branch=main');
+  await f.push('next version\n');
+  await writeFile(path.join(f.checkout, 'notes.txt'), 'keep me\n');
+  const result = await f.manager.runAction({ fullName, action: 'fix' });
+  assert.match(result.message, /stashed local changes, fast-forwarded 1 commit, restored local changes/);
+  assert.equal(result.repo.stashCount, 0);
+});

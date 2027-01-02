@@ -327,7 +327,7 @@ export function createLocalRepoManager({
   }
 
   async function inspect(fullName) {
-    const base = { fullName, path: repoPath(fullName), installed: false, state: 'not-installed', branch: null, dirty: false, detached: false, stashCount: 0, ahead: 0, behind: 0, project: null, icon: false, message: 'Source has not been downloaded to this computer.' };
+    const base = { fullName, path: repoPath(fullName), installed: false, state: 'not-installed', branch: null, dirty: false, detached: false, stashCount: 0, nestedRepos: [], ahead: 0, behind: 0, project: null, icon: false, message: 'Source has not been downloaded to this computer.' };
     try {
       if (!await locationExists(fullName)) return base;
       base.installed = true;
@@ -344,7 +344,22 @@ export function createLocalRepoManager({
       const head = header('head');
       base.branch = head === '(detached)' ? null : head || null;
       base.detached = head === '(detached)';
-      base.dirty = records.some((record) => !record.startsWith('# '));
+      // An untracked folder that is itself a Git checkout (a repo cloned
+      // inside another repo) can never be stashed and is not this repo's
+      // dirty work; it does not block updates or fixes.
+      const changes = [];
+      for (const record of records) {
+        if (record.startsWith('# ')) continue;
+        if (record.startsWith('? ') && record.endsWith('/')) {
+          const nested = record.slice(2, -1);
+          if (!nested.includes('..') && await lstat(path.join(directory, nested, '.git')).then(() => true, () => false)) {
+            base.nestedRepos.push(nested);
+            continue;
+          }
+        }
+        changes.push(record);
+      }
+      base.dirty = changes.length > 0;
       const stashes = await git(['stash', 'list'], directory, { allowedFailure: true });
       base.stashCount = stashes ? stashes.split('\n').filter(Boolean).length : 0;
       const counts = /^\+(\d+) -(\d+)$/.exec(header('ab') || '');
@@ -448,20 +463,35 @@ export function createLocalRepoManager({
     // --include-untracked matches the dashboard's dirty definition (tracked
     // edits + untracked files). The message timestamps the stash so repeated
     // stashes are distinguishable in `git stash list`.
-    await git(['stash', 'push', '--include-untracked', '--message', `Repo Dashboard stash ${new Date().toISOString()}`], directory);
+    const stashBefore = before.stashCount || 0;
+    const pushStash = async () => {
+      try {
+        await git(['stash', 'push', '--include-untracked', '--message', `Repo Dashboard stash ${new Date().toISOString()}`], directory);
+      } catch (error) {
+        // Nothing stashable (for example only nested checkouts remain) is
+        // not a failure; the inspect below decides whether we are clean.
+        if (!/no local changes/i.test(error.cause?.stderr || error.message)) throw error;
+      }
+    };
+    await pushStash();
     let after = await inspect(fullName);
     if (after.dirty) {
       // Some leftovers (for example a second wave of untracked files exposed
       // by the first stash) clear with one more push.
-      await git(['stash', 'push', '--include-untracked', '--message', `Repo Dashboard stash ${new Date().toISOString()}`], directory, { allowedFailure: true });
+      await pushStash();
       after = await inspect(fullName);
     }
     if (after.dirty) {
       const remaining = await git(['status', '--porcelain', '--untracked-files=normal'], directory, { allowedFailure: true });
       const paths = (remaining || '').split('\n').filter(Boolean).slice(0, 5)
         .map((line) => line.slice(3)).join(', ');
+      // Roll back the stashes this attempt created so repeated fix attempts
+      // do not pile up stash entries; the checkout returns to how it was.
+      for (let created = (after.stashCount || 0) - stashBefore; created > 0; created--) {
+        await git(['stash', 'pop', 'stash@{0}'], directory, { allowedFailure: true });
+      }
       throw new LocalRepoError(
-        `Stash did not clear all local changes${paths ? ` (remaining: ${paths})` : ''}. These are usually nested Git repositories, submodules, or files Git is configured to skip; inspect them in Terminal. Your stashed work is safe and can be restored with Restore stash.`,
+        `Stash did not clear all local changes${paths ? ` (remaining: ${paths})` : ''}. These are usually nested Git repositories, submodules, or files Git is configured to skip; inspect them in Terminal. The checkout was left as it was.`,
         409);
     }
     return `Stashed local changes in ${fullName}. Restore them with the Restore stash button, or 'git stash pop' in Terminal.`;
