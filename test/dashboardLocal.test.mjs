@@ -10,6 +10,7 @@ class Element {
   constructor() {
     this.children = [];
     this.attributes = {};
+    this.style = {};
     this.dataset = {};
     this.disabled = false;
     this.innerHTML = '';
@@ -31,6 +32,12 @@ class Element {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
     this.listeners.get(name).push(listener);
   }
+  querySelector(selector) {
+    this.matches ??= new Map();
+    if (!this.matches.has(selector)) this.matches.set(selector, new Element());
+    return this.matches.get(selector);
+  }
+  focus() {}
   setAttribute(name, value) { this.attributes[name] = value; }
   appendChild(child) { child.parent = this; this.children.push(child); }
   replaceChildren() { this.children = []; this._text = ''; }
@@ -41,7 +48,7 @@ class Element {
 }
 
 function response(body, status = 200) {
-  return { ok: status >= 200 && status < 300, status, json: async () => body };
+  return { ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body };
 }
 
 function checkout(fullName, state = 'ready', overrides = {}) {
@@ -52,29 +59,31 @@ function checkout(fullName, state = 'ready', overrides = {}) {
   };
 }
 
-function harness(fetch, { protocol = 'http:', storage = new Map() } = {}) {
+function harness(fetch, { protocol = 'http:', storage = new Map(), cards = [] } = {}) {
   const elements = new Map();
   const document = {
     getElementById: (id) => {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
     },
-    querySelectorAll: () => [],
+    querySelectorAll: (selector) => selector === '.card[data-repo]' ? cards : [],
     createElement: () => new Element(),
     addEventListener() {}
   };
   const context = vm.createContext({
-    document, fetch, location: { protocol },
+    document, fetch, location: { protocol }, AbortController,
+    sessionStorage: { removeItem() {} },
     localStorage: {
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, String(value)),
       removeItem: (key) => storage.delete(key)
     },
-    window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
+    window: { innerHeight: 900, matchMedia: () => ({ matches: false, addEventListener() {} }) },
     console, setTimeout, clearTimeout, setInterval, clearInterval
   });
-  vm.runInContext(`${script}\nglobalThis.dashboardTest = { normalizeRuns, state, els, bindEvents, handleCardActivation, handleCardDoubleClick, localPrimaryAction, runLocalAction, updateInstalledRepos, stashDirtyAndUpdate, checkServer, renderLocalRepo, renderLocalPanel, readLocalStatus, cardIcon, normalizeRepo, decorateRepo, loadPins, togglePin, isPinned, setQuick };`, context);
+  vm.runInContext(`${script}\nglobalThis.dashboardTest = { refreshData, forgetToken, normalizeRuns, state, els, bindEvents, handleCardActivation, handleCardDoubleClick, localPrimaryAction, runLocalAction, updateInstalledRepos, stashDirtyAndUpdate, checkServer, renderLocalRepo, renderLocalPanel, readLocalStatus, cardIcon, normalizeRepo, decorateRepo, loadPins, togglePin, isPinned, setQuick };`, context);
   const api = context.dashboardTest;
+  api.els.progress.appendChild(new Element());
   api.els.sortSelect.options = [];
   api.state.server = { checked: true, online: true, localRepos: true, projectInstall: true, csrfToken: 'local-session-secret', platform: 'darwin', openai: false, model: '' };
   api.state.local.gitAvailable = true;
@@ -101,6 +110,112 @@ test('CI status considers each workflow on the head and ignores superseded attem
   assert.equal(api.normalizeRuns([docs, { ...failed, status: 'in_progress' }]).status, 'running');
   assert.equal(api.normalizeRuns([docs], false).status, 'unknown');
   assert.equal(api.normalizeRuns([]).status, 'none');
+});
+
+function githubPage(nodes, endCursor = null) {
+  const pageInfo = { hasNextPage: Boolean(endCursor), endCursor };
+  return response({ data: { viewer: { login: 'owner', repositories: { nodes, pageInfo } } } });
+}
+
+function githubRepo(id) {
+  return {
+    id, nameWithOwner: `team/${id}`, url: `https://github.com/team/${id}`,
+    defaultBranchRef: { name: 'release/v2', target: { oid: 'abc' } },
+    pushedAt: new Date().toISOString(), pullRequests: { totalCount: 1 },
+    recentPullRequests: { nodes: [{ number: 7, title: 'Review this' }] }
+  };
+}
+
+test('PRs appear before pagination finishes, then pins and visible cards lead the Actions queue', async () => {
+  const storage = new Map([['repoDashboard.pins.owner', '["pin"]']]);
+  const cards = [{
+    dataset: { repo: 'team/repo-11' },
+    getBoundingClientRect: () => ({ top: 10, bottom: 200, height: 190 })
+  }];
+  const checks = [];
+  let finishPage, finishPin;
+  const api = harness(async (url, options) => {
+    if (url.endsWith('/graphql')) {
+      if (!JSON.parse(options.body).variables.cursor) return githubPage([githubRepo('first')], 'next');
+      return new Promise((resolve) => { finishPage = resolve; });
+    }
+    checks.push(url);
+    if (url.includes('/pin/')) return new Promise((resolve) => { finishPin = resolve; });
+    return response({ workflow_runs: [] });
+  }, { storage, cards });
+  api.state.server.online = false;
+  const refresh = api.refreshData();
+  await new Promise(setImmediate);
+  assert.match(api.els.allGrid.innerHTML, /1 PR · 1 review/);
+  assert.match(api.els.allGrid.innerHTML, /Checking CI/);
+  assert.equal(checks.length, 0);
+  finishPage(githubPage([
+    ...Array.from({ length: 12 }, (_, i) => githubRepo('repo-' + i)),
+    githubRepo('pin'), { ...githubRepo('archive'), isArchived: true },
+    { ...githubRepo('empty'), defaultBranchRef: null }
+  ]));
+  await new Promise(setImmediate);
+  assert.match(checks[0], /team\/pin\/actions\/runs\?branch=release%2Fv2&head_sha=abc&per_page=100&page=1/);
+  assert.match(checks[1], /team\/repo-11\/actions/);
+  assert.equal(checks.length, 14, 'the slow pin does not block subsequent checks');
+  assert.equal(storage.has('repoDashboard.cache.v2'), false);
+  assert.equal(api.state.repos[0].workflow.status, 'none');
+  assert.equal(api.state.repos.length, 15);
+  api.setQuick('failing');
+  finishPin(response({ workflow_runs: [{ status: 'completed', conclusion: 'failure', name: 'Tests' }] }));
+  await refresh;
+  assert.equal(api.els.allCountBadge.textContent, 1);
+  assert.match(api.els.allGrid.innerHTML, /team\/pin/);
+  assert.doesNotMatch(api.els.summary.innerHTML, /checking/);
+  const cached = JSON.parse(storage.get('repoDashboard.cache.v2'));
+  assert.equal(cached.repos.find((repo) => repo.pinId === 'pin').workflow.status, 'failure');
+  assert.ok(cached.repos.every((repo) => repo.workflow.status !== 'checking'));
+});
+
+test('a rerun on the same commit replaces the old failure even when another check is unavailable', async () => {
+  let attempt = 0;
+  const api = harness(async (url) => {
+    if (url.endsWith('/graphql')) return githubPage([githubRepo('first'), githubRepo('restricted')]);
+    if (url.includes('/restricted/')) return response({}, 403);
+    attempt++;
+    const failure = { workflow_id: 1, run_number: 5, run_attempt: 1, status: 'completed', conclusion: 'failure' };
+    const rerun = { ...failure, run_attempt: 2, conclusion: 'success' };
+    return response({ workflow_runs: attempt === 1 ? [failure] : [failure, rerun] });
+  });
+  api.state.server.online = false;
+  await api.refreshData();
+  assert.equal(api.state.repos[0].workflow.status, 'failure');
+  api.setQuick('failing');
+  assert.equal(api.els.allCountBadge.textContent, 1);
+  await api.refreshData();
+  assert.equal(attempt, 2);
+  assert.equal(api.state.repos[0].workflow.status, 'success');
+  assert.equal(api.state.repos[1].workflow.status, 'unavailable');
+  assert.equal(api.els.allEmpty.classList.contains('hidden'), false);
+  assert.equal(api.els.allGrid.innerHTML, '');
+  assert.match(api.els.summary.innerHTML, /1 passing · 1 unavailable/);
+});
+
+test('forgetting a token prevents late results from overwriting the next session', async () => {
+  const storage = new Map();
+  let finishCheck;
+  const api = harness(async (url, options) => {
+    if (options.headers.Authorization === 'Bearer next') return githubPage([{ ...githubRepo('next'), defaultBranchRef: null }]);
+    if (url.endsWith('/graphql')) return githubPage([githubRepo('previous')]);
+    return new Promise((resolve) => { finishCheck = resolve; });
+  }, { storage });
+  api.state.server.online = false;
+  const old = api.refreshData();
+  await new Promise(setImmediate);
+  api.forgetToken();
+  api.state.token = 'next';
+  await api.refreshData();
+  finishCheck(response({ workflow_runs: [{ status: 'completed', conclusion: 'failure' }] }));
+  await old;
+  assert.equal(api.state.repos[0].pinId, 'next');
+  assert.equal(api.state.repos[0].workflow.status, 'none');
+  assert.doesNotMatch(storage.get('repoDashboard.cache.v2'), /previous/);
+  assert.doesNotMatch(api.els.allGrid.innerHTML, /previous/);
 });
 
 function dashboardRepo(api, id, nameWithOwner) {

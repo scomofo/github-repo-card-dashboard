@@ -113,6 +113,7 @@ npm --version
 - Light, dark and system themes.
 - Optional auto refresh (5 / 15 / 30 minutes) with a progress bar during loads.
 - Cached data shown instantly on launch while GitHub refreshes.
+- On a first connection, you can open pull requests as each page of repositories arrives. On subsequent refreshes the existing list stays available until all repository pages arrive. Actions checks then start with the open details drawer, pinned repositories and cards in view. **Checking CI…** marks pending results. Each refresh checks the current default-branch commit again, including reruns. The dashboard saves the new cache after the checks finish.
 - GitHub API budget shown at the bottom of the page.
 - Keyboard shortcuts: `/` search, `R` refresh, `C` chat, `Esc` close.
 - Token can be remembered in `localStorage` or kept only for the current tab.

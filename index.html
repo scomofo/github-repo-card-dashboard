@@ -725,6 +725,8 @@
     .card {
       display: flex;
       flex-direction: column;
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto 340px;
       position: relative;
       border: 1px solid var(--border);
       border-radius: var(--radius);
@@ -953,6 +955,7 @@
 
     .dense .description, .dense .stats, .dense .topics { display: none; }
     .dense .grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+    .dense .card { contain-intrinsic-block-size: auto 220px; }
     .dense .card-main { padding: 10px 12px 10px; }
     .dense .actions a span, .dense .actions button span { display: none; }
     .dense .actions .icon { width: 15px; height: 15px; }
@@ -1486,7 +1489,7 @@
         <button id="forgetButton" class="ghost" type="button" title="Remove the token and cached data from this browser"><svg class="icon"><use href="#i-logout"/></svg><span>Forget token</span></button>
       </header>
       <div id="progress" class="progress"><div></div></div>
-      <div id="progressLabel" class="progress-label"></div>
+      <div id="progressLabel" class="progress-label" role="status"></div>
 
       <div class="content">
         <div id="message" class="message hidden"></div>
@@ -1556,7 +1559,7 @@
           </div>
           <div id="allGrid" class="grid"></div>
           <div id="allEmpty" class="empty hidden">
-            No repositories match the current filters.
+            <span id="emptyLabel">No repositories match the current filters.</span>
             <button id="clearEmptyFilters" class="hidden" type="button">Clear filters</button>
           </div>
         </section>
@@ -1641,7 +1644,7 @@
       repos: [],
       owners: [],
       languages: [],
-      loading: false,
+      refresh: null,
       query: '',
       owner: 'all',
       language: 'all',
@@ -1663,7 +1666,7 @@
     [
       'tokenPanel', 'dashboard', 'tokenForm', 'tokenInput', 'rememberToken', 'searchInput', 'ownerFilter', 'languageFilter',
       'connectionStatus', 'refreshButton', 'themeButton', 'forgetButton', 'lastUpdated', 'progress', 'progressLabel',
-      'clearFilters', 'clearEmptyFilters',
+      'clearFilters', 'clearEmptyFilters', 'emptyLabel',
       'message', 'summary', 'languageMeta', 'languageBar', 'languageLegend', 'activityBars', 'topStarred', 'quickChips',
       'sortSelect', 'autoRefreshSelect', 'densityComfortable', 'densityCompact', 'attentionSection', 'attentionCountBadge',
       'attentionGrid', 'attentionEmpty', 'allTitle', 'allCountBadge', 'allSubtitle', 'allGrid', 'allEmpty', 'rateNote',
@@ -1963,8 +1966,9 @@
     }
 
     async function refreshData() {
-      if (!state.token || state.loading) return;
-      state.loading = true;
+      if (!state.token || state.refresh) return;
+      state.refresh = new AbortController();
+      const { signal } = state.refresh;
       state.warnings = [];
       els.refreshButton.disabled = true;
       els.refreshButton.querySelector('span').textContent = 'Refreshing…';
@@ -1974,24 +1978,27 @@
       setProgress(0.02, 'Contacting GitHub…');
 
       try {
-        const repos = await fetchRepositories();
-        const withRuns = await enrichWithWorkflowStatus(repos);
-        state.repos = withRuns.filter((repo) => !repo.isArchived).map(decorateRepo);
-        state.updatedAt = new Date().toISOString();
-        state.fromCache = false;
-        rebuildFacets();
-        saveCache();
-        render();
+        await fetchRepositories(signal);
+        if (signal.aborted) return;
         scanLocalRepos({ quiet: true });
+        await enrichWithWorkflowStatus(signal);
+        if (signal.aborted) return;
+        saveCache();
         setStatus('Connected', 'ok');
-        updateLastUpdatedLabel();
         if (state.warnings.length) {
           const unique = [...new Set(state.warnings)].slice(0, 2).join(' · ');
           showMessage(`Some fields were unavailable for this token: ${unique}`, 'warn');
         }
       } catch (error) {
+        if (signal.aborted) return;
         console.error(error);
         setStatus('Refresh failed', 'danger');
+        if (state.repos.some((repo) => repo.workflow.status === 'checking')) {
+          for (const repo of state.repos) {
+            if (repo.workflow.status === 'checking') repo.workflow = unavailableWorkflow();
+          }
+          render();
+        }
         showMessage(getFriendlyError(error), 'error');
         if (!state.repos.length) {
           els.attentionGrid.innerHTML = '';
@@ -1999,20 +2006,24 @@
           els.allEmpty.classList.remove('hidden');
         }
       } finally {
-        state.loading = false;
-        els.refreshButton.disabled = false;
-        els.refreshButton.querySelector('span').textContent = 'Refresh';
-        els.refreshButton.querySelector('.icon').style.animation = '';
-        setProgress(1, '');
-        setTimeout(() => setProgress(0, ''), 400);
+        if (!signal.aborted) finishRefresh();
       }
     }
 
-    async function fetchRepositories() {
+    function finishRefresh() {
+      state.refresh = null;
+      els.refreshButton.disabled = false;
+      els.refreshButton.querySelector('span').textContent = 'Refresh';
+      els.refreshButton.querySelector('.icon').style.animation = '';
+      setProgress(0, '');
+    }
+
+    async function fetchRepositories(signal) {
       const repos = [];
+      const coldStart = state.repos.length === 0;
       const since = new Date(Date.now() - COMMIT_WINDOW_DAYS * DAY).toISOString();
       let cursor = null;
-      let page = 0;
+      let loaded = 0;
 
       const query = `
         query RepoDashboard($cursor: String, $since: GitTimestamp!) {
@@ -2085,21 +2096,31 @@
       `;
 
       do {
-        page += 1;
-        const data = await githubGraphql(query, { cursor, since });
+        const data = await githubGraphql(query, { cursor, since }, signal);
+        signal.throwIfAborted();
         const connection = data.viewer.repositories;
         if (state.viewer !== data.viewer.login) {
           state.viewer = data.viewer.login;
           loadPins();
         }
         if (data.rateLimit) state.rate.graphql = data.rateLimit;
-        repos.push(...connection.nodes.filter(Boolean).map(normalizeRepo));
-        const total = connection.totalCount || repos.length;
-        setProgress(Math.min(0.45, 0.05 + 0.4 * (repos.length / Math.max(total, 1))), `Loaded ${repos.length} of ${total} repositories…`);
+        loaded += connection.nodes.length;
+        repos.push(...connection.nodes.filter((repo) => repo && !repo.isArchived).map(normalizeRepo).map(decorateRepo));
+        const total = connection.totalCount || loaded;
+        setProgress(Math.min(0.45, 0.05 + 0.4 * (loaded / Math.max(total, 1))), `Loaded ${loaded} of ${total} repositories…`);
         cursor = connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null;
+        // Show the first PRs immediately on startup. Keep an existing complete
+        // view and its selected filters intact until all pages have arrived.
+        if (coldStart || !cursor) {
+          const appendOnly = state.repos === repos;
+          state.repos = repos;
+          state.updatedAt = new Date().toISOString();
+          state.fromCache = false;
+          rebuildFacets();
+          render(appendOnly ? new Set() : undefined);
+          updateLastUpdatedLabel();
+        }
       } while (cursor);
-
-      return repos;
     }
 
     function normalizeRepo(repo) {
@@ -2175,43 +2196,86 @@
           reviewDecision: pr.reviewDecision || null,
           author: pr.author?.login || ''
         })),
-        workflow: { status: 'unknown', conclusion: null, text: 'Actions unknown', history: [] }
+        workflow: commit?.oid ? { status: 'checking', text: 'Checking Actions', history: [] } : normalizeRuns([])
       };
     }
 
-    async function enrichWithWorkflowStatus(repos) {
-      const limit = 8;
-      const results = [];
-      let done = 0;
+    function unavailableWorkflow(status) {
+      const text = status === 404 ? 'Actions disabled' : 'Actions unavailable';
+      return { status: 'unavailable', text, history: [] };
+    }
 
-      for (let index = 0; index < repos.length; index += limit) {
-        const batch = repos.slice(index, index + limit);
-        const enriched = await Promise.all(batch.map(async (repo) => {
-          try {
-            if (!repo.lastCommit?.sha) return { ...repo, workflow: normalizeRuns([]) };
-            const path = `/repos/${repo.fullName}/actions/runs?branch=${encodeURIComponent(repo.defaultBranch)}&head_sha=${encodeURIComponent(repo.lastCommit.sha)}&per_page=100`;
-            const runs = [];
-            let total = 0;
-            for (let page = 1; page <= 10; page++) {
-              const data = await githubRest(`${path}&page=${page}`);
-              const batchRuns = data.workflow_runs || [];
-              runs.push(...batchRuns);
-              total = data.total_count ?? runs.length;
-              if (batchRuns.length < 100 || runs.length >= total) break;
-            }
-            return { ...repo, workflow: normalizeRuns(runs, runs.length >= total) };
-          } catch (error) {
-            const text = error.status === 404 ? 'Actions disabled' : 'Actions unavailable';
-            return { ...repo, workflow: { status: 'none', conclusion: null, text, history: [] } };
-          } finally {
-            done += 1;
-          }
-        }));
-        results.push(...enriched);
-        setProgress(0.45 + 0.55 * (done / Math.max(repos.length, 1)), `Checking Actions status ${done} of ${repos.length}…`);
+    async function fetchWorkflow(repo, signal) {
+      const path = `/repos/${repo.fullName}/actions/runs?branch=${encodeURIComponent(repo.defaultBranch)}&head_sha=${encodeURIComponent(repo.lastCommit.sha)}&per_page=100`;
+      const runs = [];
+      let total = 0;
+      try {
+        for (let page = 1; page <= 10; page++) {
+          const data = await githubRest(`${path}&page=${page}`, signal);
+          if (!Array.isArray(data.workflow_runs)) return unavailableWorkflow();
+          runs.push(...data.workflow_runs);
+          total = data.total_count ?? runs.length;
+          if (data.workflow_runs.length < 100 || runs.length >= total) break;
+        }
+        return normalizeRuns(runs, runs.length >= total);
+      } catch (error) {
+        signal.throwIfAborted();
+        return unavailableWorkflow(error.status);
+      }
+    }
+
+    function workflowQueue() {
+      const priority = new Map();
+      for (const card of document.querySelectorAll('.card[data-repo]')) {
+        const rect = card.getBoundingClientRect();
+        if (!rect.height) continue;
+        if (rect.bottom > 0 && rect.top < window.innerHeight) priority.set(card.dataset.repo, 2);
+        else if (!priority.has(card.dataset.repo)) priority.set(card.dataset.repo, 3);
+      }
+      return state.repos.flatMap((repo, index) => {
+        if (repo.workflow.status !== 'checking') return [];
+        const rank = repo.id === state.drawerRepo ? 0 : isPinned(repo.pinId) ? 1 : priority.get(repo.id) ?? 4;
+        return [{ index, rank }];
+      }).sort((a, b) => a.rank - b.rank);
+    }
+
+    async function enrichWithWorkflowStatus(signal) {
+      const queue = workflowQueue();
+      if (!queue.length) return;
+      let next = 0;
+      let done = 0;
+      const changed = new Set();
+      let timer;
+      function updateView() {
+        timer = null;
+        if (signal.aborted) return;
+        setProgress(0.45 + 0.55 * done / queue.length, `Checking Actions · ${done} of ${queue.length}`);
+        if (changed.size) render(changed);
+        changed.clear();
       }
 
-      return results;
+      // Refill free slots independently. Batch only the DOM updates, so one
+      // slow repository never holds up the next group of requests.
+      async function worker() {
+        while (next < queue.length) {
+          const { index } = queue[next++];
+          const repo = state.repos[index];
+          const workflow = await fetchWorkflow(repo, signal);
+          signal.throwIfAborted();
+          state.repos[index] = decorateRepo({ ...repo, workflow });
+          done++;
+          changed.add(repo.id);
+          if (!timer) timer = setTimeout(updateView, 200);
+        }
+      }
+
+      updateView();
+      try {
+        await Promise.all(Array.from({ length: Math.min(8, queue.length) }, worker));
+      } finally {
+        clearTimeout(timer);
+      }
+      updateView();
     }
 
     function normalizeRuns(runs, complete = true) {
@@ -2305,8 +2369,9 @@
       };
     }
 
-    async function githubGraphql(query, variables) {
+    async function githubGraphql(query, variables, signal) {
       const response = await fetch('https://api.github.com/graphql', {
+        signal,
         method: 'POST',
         headers: {
           Authorization: `Bearer ${state.token}`,
@@ -2316,6 +2381,7 @@
         body: JSON.stringify({ query, variables })
       });
       const body = await response.json().catch(() => ({}));
+      signal.throwIfAborted();
       if (!response.ok) throw makeGithubError(response, body);
       if (body.errors?.length) {
         if (!body.data?.viewer?.repositories) throw makeGithubError(response, body);
@@ -2324,14 +2390,16 @@
       return body.data;
     }
 
-    async function githubRest(path) {
+    async function githubRest(path, signal) {
       const response = await fetch(`https://api.github.com${path}`, {
+        signal,
         headers: {
           Authorization: `Bearer ${state.token}`,
           Accept: 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28'
         }
       });
+      signal.throwIfAborted();
       const remaining = response.headers.get('x-ratelimit-remaining');
       if (remaining !== null) {
         state.rate.rest = {
@@ -2341,6 +2409,7 @@
         };
       }
       const body = await response.json().catch(() => ({}));
+      signal.throwIfAborted();
       if (!response.ok) throw makeGithubError(response, body);
       return body;
     }
@@ -2380,15 +2449,20 @@
       select.value = state[key];
     }
 
-    function render() {
+    function render(workflowChanges) {
       const base = baseFiltered();
       const quick = QUICK_FILTERS.find((filter) => filter.key === state.quick) || QUICK_FILTERS[0];
       const repos = base.filter(quick.test).sort(SORTERS[state.sort] || SORTERS.pushed);
       const attention = repos.filter((repo) => repo.attention.score > 0).sort(SORTERS.attention);
 
+      const focused = document.activeElement;
+      const focusedGroup = focused?.parentElement;
       renderSummary(base);
       renderInsights(repos);
       renderChips(base);
+      if (workflowChanges && focused?.dataset?.quick) {
+        focusedGroup?.querySelector(`[data-quick="${focused.dataset.quick}"]`)?.focus({ preventScroll: true });
+      }
 
       const canClear = state.repos.length > 0 &&
         (state.query !== '' || state.owner !== 'all' || state.language !== 'all' || state.quick !== 'all');
@@ -2399,7 +2473,9 @@
       els.attentionSection.classList.toggle('hidden', !showAttention);
       if (showAttention) {
         els.attentionCountBadge.textContent = attention.length;
-        renderGrid(els.attentionGrid, attention, true);
+        renderGrid(els.attentionGrid, attention, true, workflowChanges);
+        els.attentionEmpty.textContent = base.some((repo) => repo.workflow.status === 'checking')
+          ? 'Still checking Actions for this view.' : 'No known issues in this view.';
         els.attentionEmpty.classList.toggle('hidden', attention.length > 0);
       }
 
@@ -2408,11 +2484,13 @@
       els.allSubtitle.textContent = state.quick === 'all'
         ? `Sorted by ${sortLabel()}. Double-click to install or update an app; choose Details to inspect.`
         : `Repositories matching "${quick.label}", sorted by ${sortLabel()}.`;
-      renderGrid(els.allGrid, repos, false);
+      renderGrid(els.allGrid, repos, false, workflowChanges);
+      els.emptyLabel.textContent = ['failing', 'attention'].includes(state.quick) && base.some((repo) => repo.workflow.status === 'checking')
+        ? 'Still checking Actions for this view.' : 'No repositories match the current filters.';
       els.allEmpty.classList.toggle('hidden', repos.length > 0);
       renderRateNote();
       renderLocalPanel();
-      if (state.drawerRepo) renderDrawer(state.drawerRepo);
+      if (state.drawerRepo && (!workflowChanges || workflowChanges.has(state.drawerRepo))) renderDrawer(state.drawerRepo);
     }
 
     function sortLabel() {
@@ -2445,6 +2523,8 @@
         repos: repos.length,
         attention: repos.filter((repo) => repo.attention.score > 0).length,
         failing: repos.filter((repo) => repo.workflow.status === 'failure').length,
+        checking: repos.filter((repo) => repo.workflow.status === 'checking').length,
+        unavailable: repos.filter((repo) => ['unavailable', 'unknown'].includes(repo.workflow.status)).length,
         review: repos.reduce((sum, repo) => sum + repo.reviewNeeded, 0),
         prs: repos.reduce((sum, repo) => sum + repo.openPrs, 0),
         issues: repos.reduce((sum, repo) => sum + repo.openIssues, 0),
@@ -2455,10 +2535,12 @@
         private: repos.filter((repo) => repo.isPrivate).length
       };
 
+      const ciNote = totals.checking ? `${totals.checking} checking` : totals.unavailable ? `${totals.unavailable} unavailable` : '';
+      const passing = repos.filter((repo) => repo.workflow.status === 'success').length;
       const tiles = [
         { key: 'all', icon: 'repo', label: 'Repositories', value: totals.repos, note: `${totals.private} private` },
-        { key: 'attention', icon: 'alert', label: 'Need attention', value: totals.attention, tone: totals.attention ? 'warn' : 'ok', note: totals.attention ? 'sorted by urgency' : 'all clear' },
-        { key: 'failing', icon: 'x', label: 'Failing CI', value: totals.failing, tone: totals.failing ? 'danger' : 'ok', note: `${repos.filter((repo) => repo.workflow.status === 'success').length} passing` },
+        { key: 'attention', icon: 'alert', label: 'Need attention', value: totals.attention, tone: totals.attention ? 'warn' : ciNote ? '' : 'ok', note: totals.attention ? 'sorted by urgency' : ciNote || 'all clear' },
+        { key: 'failing', icon: 'x', label: 'Failing CI', value: totals.failing, tone: totals.failing ? 'danger' : ciNote ? '' : 'ok', note: [`${passing} passing`, ciNote].filter(Boolean).join(' · ') },
         { key: 'review', icon: 'eye', label: 'PRs awaiting review', value: totals.review, tone: totals.review ? 'warn' : '', note: `${totals.prs} open PRs total` },
         { key: 'issues', icon: 'issue', label: 'Open issues', value: totals.issues, note: `across ${repos.filter((repo) => repo.openIssues > 0).length} repos` },
         { key: 'active', icon: 'commit', label: 'Commits (30d)', value: totals.commits, note: `${totals.active} repos pushed this week` },
@@ -2538,7 +2620,30 @@
       els.clearEmptyFilters.classList.add('hidden');
     }
 
-    function renderGrid(container, repos, attentionGrid) {
+    function renderGrid(container, repos, attentionGrid, workflowChanges) {
+      // Keep links and focus in place as pages arrive and CI badges change.
+      // Rebuild if a failure changed the ranking or a filter changed membership.
+      const cards = Array.from(container.children);
+      if (workflowChanges && cards.length && cards.every((card, index) => card.dataset.repo === repos[index]?.id)) {
+        cards.forEach((card, index) => {
+          const repo = repos[index];
+          if (!workflowChanges.has(repo.id)) return;
+          card.querySelector('[data-workflow]').outerHTML = workflowBadge(repo.workflow);
+          const link = card.querySelector('[data-actions]');
+          link.href = repo.workflow.url || `${repo.url}/actions`;
+          link.title = repo.workflow.url ? 'Open latest workflow run' : 'Open Actions';
+          if (attentionGrid && repo.workflow.status === 'failure') {
+            card.classList.add('severe');
+            card.querySelector('.reasons').innerHTML = renderReasons(repo);
+          }
+        });
+        if (cards.length < repos.length) {
+          const more = repos.slice(cards.length).map((repo) => renderCard(repo, attentionGrid)).join('');
+          container.insertAdjacentHTML('beforeend', more);
+          hydrateProjectIcons(container);
+        }
+        return;
+      }
       container.innerHTML = repos.map((repo) => renderCard(repo, attentionGrid)).join('');
       hydrateProjectIcons(container);
     }
@@ -2584,7 +2689,6 @@
       const classes = ['card'];
       if (attentionGrid && repo.attention.score > 0) classes.push('attention');
       if (attentionGrid && repo.workflow.status === 'failure') classes.push('severe');
-      const workflowClass = getWorkflowClass(repo.workflow.status);
       const activityBadge = activityBadgeFor(repo);
 
       return `
@@ -2607,7 +2711,7 @@
             </div>
             <div class="badge-row">
               <span class="badge" title="Primary language"><span class="lang-dot" style="background:${escapeAttr(repo.languageColor)}"></span>${escapeHtml(repo.language)}</span>
-              <span class="badge ${workflowClass}" title="${escapeAttr(workflowTitle(repo.workflow))}">${icon(workflowIcon(repo.workflow.status))}${escapeHtml(shortWorkflowText(repo.workflow))}${renderRunHistory(repo.workflow.history)}</span>
+              ${workflowBadge(repo.workflow)}
               <span class="badge ${repo.openPrs > 0 ? (repo.reviewNeeded > 0 ? 'warn' : 'info') : ''}" title="${repo.reviewNeeded} awaiting review">${icon('pr')}${repo.openPrs} PR${repo.openPrs === 1 ? '' : 's'}${repo.reviewNeeded ? ` · ${repo.reviewNeeded} review` : ''}</span>
               <span class="badge ${repo.openIssues > 0 ? 'info' : ''}">${icon('issue')}${repo.openIssues} issue${repo.openIssues === 1 ? '' : 's'}</span>
               ${activityBadge}
@@ -2619,7 +2723,7 @@
               <div class="stat"><span>${icon('clock')}Push</span><strong title="${escapeAttr(absoluteDate(repo.pushedAt))}">${relativeShort(repo.pushedAt)}</strong></div>
               <div class="stat"><span>${icon('fork')}Branch</span><strong title="${escapeAttr(repo.defaultBranch)}">${escapeHtml(repo.defaultBranch)}</strong></div>
             </div>
-            ${attentionGrid && repo.attention.reasons.length ? `<div class="reasons">${repo.attention.reasons.map((reason) => `<span class="reason ${reason.level}">${escapeHtml(reason.text)}</span>`).join('')}</div>` : ''}
+            ${attentionGrid && repo.attention.reasons.length ? `<div class="reasons">${renderReasons(repo)}</div>` : ''}
             ${!attentionGrid && repo.topics.length ? `<div class="topics">${repo.topics.slice(0, 5).map((topic) => `<span class="topic">${escapeHtml(topic)}</span>`).join('')}</div>` : ''}
           </div>
           <div data-local-view="${escapeAttr(repo.fullName)}">${renderLocalRepo(repo.fullName)}</div>
@@ -2628,10 +2732,18 @@
             <a href="${escapeAttr(repo.url)}" target="_blank" rel="noreferrer" title="Open repository">${icon('repo')}<span>Repo</span></a>
             <a href="${escapeAttr(repo.url)}/issues" target="_blank" rel="noreferrer" title="Open issues">${icon('issue')}<span>Issues</span></a>
             <a href="${escapeAttr(repo.url)}/pulls" target="_blank" rel="noreferrer" title="Open pull requests">${icon('pr')}<span>PRs</span></a>
-            <a href="${escapeAttr(repo.workflow.url || `${repo.url}/actions`)}" target="_blank" rel="noreferrer" title="${escapeAttr(repo.workflow.url ? 'Open latest workflow run' : 'Open Actions')}">${icon('play')}<span>Actions</span></a>
+            <a data-actions href="${escapeAttr(repo.workflow.url || `${repo.url}/actions`)}" target="_blank" rel="noreferrer" title="${escapeAttr(repo.workflow.url ? 'Open latest workflow run' : 'Open Actions')}">${icon('play')}<span>Actions</span></a>
           </nav>
         </article>
       `;
+    }
+
+    function workflowBadge(workflow) {
+      return `<span data-workflow class="badge ${getWorkflowClass(workflow.status)}" title="${escapeAttr(workflowTitle(workflow))}">${icon(workflowIcon(workflow.status))}${escapeHtml(shortWorkflowText(workflow))}${renderRunHistory(workflow.history)}</span>`;
+    }
+
+    function renderReasons(repo) {
+      return repo.attention.reasons.map((reason) => `<span class="reason ${reason.level}">${escapeHtml(reason.text)}</span>`).join('');
     }
 
     function activityBadgeFor(repo) {
@@ -2647,6 +2759,8 @@
     }
 
     function shortWorkflowText(workflow) {
+      if (workflow.status === 'checking') return 'Checking CI…';
+      if (workflow.status === 'unavailable') return workflow.text;
       if (workflow.status === 'success') return 'Passing';
       if (workflow.status === 'failure') return (workflow.conclusion || 'failing').replaceAll('_', ' ').replace(/^\w/, (letter) => letter.toUpperCase());
       if (workflow.status === 'running') return 'Running';
@@ -2662,7 +2776,7 @@
     function workflowIcon(status) {
       if (status === 'success') return 'check';
       if (status === 'failure') return 'x';
-      if (status === 'running') return 'refresh';
+      if (status === 'running' || status === 'checking') return 'refresh';
       return 'play';
     }
 
@@ -2719,7 +2833,7 @@
         sections.push(`
           <div class="drawer-section">
             <h4>Why it needs attention</h4>
-            <div class="reasons" style="margin-top:0">${repo.attention.reasons.map((reason) => `<span class="reason ${reason.level}">${escapeHtml(reason.text)}</span>`).join('')}</div>
+            <div class="reasons" style="margin-top:0">${renderReasons(repo)}</div>
           </div>
         `);
       }
@@ -3380,6 +3494,8 @@
 
     function forgetToken() {
       if (state.local.bulk || state.local.scanning || state.local.pending.size) return;
+      state.refresh?.abort();
+      finishRefresh();
       localStorage.removeItem(STORAGE_TOKEN);
       sessionStorage.removeItem(STORAGE_TOKEN);
       localStorage.removeItem(STORAGE_CACHE);
@@ -3395,11 +3511,14 @@
       state.viewer = null;
       state.pins.clear();
       state.updatedAt = null;
+      state.rate = { graphql: null, rest: null };
+      updateLastUpdatedLabel();
       resetFilterFields();
       closeDrawer();
       clearInterval(autoRefreshTimer);
       showTokenPanel();
-      renderLocalViews();
+      rebuildFacets();
+      render();
       showToast('Token and cached data removed');
     }
 
@@ -3411,7 +3530,7 @@
     }
 
     function updateLastUpdatedLabel() {
-      if (!state.updatedAt) { els.lastUpdated.textContent = 'Not refreshed yet'; return; }
+      if (!state.updatedAt) { els.lastUpdated.textContent = 'Not refreshed yet'; els.lastUpdated.title = ''; return; }
       const prefix = state.fromCache ? 'Cached' : 'Updated';
       els.lastUpdated.textContent = `${prefix} ${relativeTime(state.updatedAt)} · ${state.repos.length} repos`;
       els.lastUpdated.title = absoluteDate(state.updatedAt);
