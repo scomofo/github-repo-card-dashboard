@@ -84,11 +84,29 @@ async function stop() {
   throw new Error('Repo Dashboard is finishing an operation. Wait for the repository operation to complete and try again; no files have been replaced.');
 }
 
+async function codeChangedSince(startedAt) {
+  // A server started before the latest code change serves new HTML from disk
+  // with an old backend, which silently breaks new actions. Treat a missing
+  // start time (older server) as stale too.
+  if (!Number.isFinite(startedAt)) return true;
+  for (const file of ['server.mjs', 'index.html', join('src', 'localRepos.mjs')]) {
+    const details = await stat(join(runtime, file)).catch(() => null);
+    if (details && details.mtimeMs > startedAt) return true;
+  }
+  return false;
+}
+
 async function start() {
   let current = await health();
   if (current.dashboard) {
-    console.log(`Repo Dashboard is already running at ${url}`);
-    return;
+    if (!await codeChangedSince(current.body.startedAt)) {
+      console.log(`Repo Dashboard is already running at ${url}`);
+      return;
+    }
+    console.log('Repo Dashboard code changed since the running server started; restarting it.');
+    await stop();
+    current = await health();
+    if (current.dashboard) throw new Error('The previous dashboard server did not stop. Close its Terminal window, then try again.');
   }
   if (current.reachable) throw new Error(`Port ${port} is used by another service. Close that service or launch with a different PORT.`);
 

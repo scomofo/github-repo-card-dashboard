@@ -17,6 +17,8 @@ const port = Number(process.env.PORT || 8787);
 const openaiApiKey = process.env.OPENAI_API_KEY || '';
 const openaiModel = process.env.OPENAI_MODEL || 'gpt-5.4-mini';
 
+const serverStartedAt = Date.now();
+
 export function createDashboardServer({ localManager = createLocalRepoManager() } = {}) {
   const csrfToken = randomBytes(32).toString('hex');
   const server = http.createServer(async (request, response) => {
@@ -65,6 +67,7 @@ export function createDashboardServer({ localManager = createLocalRepoManager() 
       if (request.method === 'GET' && request.url === '/api/health') {
         sendJson(response, 200, {
           ok: true, app: 'repo-dashboard', localRepos: true, projectInstall: true, csrfToken,
+          capabilities: { localFix: true }, startedAt: serverStartedAt,
           platform: process.platform, pid: process.pid, runtime: root,
           openai: Boolean(openaiApiKey), model: openaiApiKey ? openaiModel : ''
         });

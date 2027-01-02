@@ -28,6 +28,11 @@ if "%OPENAI_API_KEY%"=="" (
 
 set "HEALTH_URL=http://127.0.0.1:%PORT%/api/health"
 
+rem If an older dashboard server is still running, it would serve the new
+rem page from disk with an old backend and new actions would silently fail.
+rem Stop it first so this launch always runs the current code.
+powershell -NoProfile -Command "try { $h = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 '%HEALTH_URL%'; if ($h.app -eq 'repo-dashboard' -and $h.pid) { $proc = Get-Process -Id $h.pid -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -eq 'node') { Write-Host 'Restarting the running Repo Dashboard server so it uses the current code...'; Stop-Process -Id $h.pid; Start-Sleep -Seconds 2 } } } catch {}"
+
 start "Repo Dashboard" node server.mjs
 
 rem Wait for the server to answer /api/health before opening the browser.
