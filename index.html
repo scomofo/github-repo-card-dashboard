@@ -3065,7 +3065,7 @@
 
     // States the automatic fix pass can safely resolve on its own.
     function canFixLocal(repo) {
-      return Boolean(repo?.installed && (repo.detached || ['dirty', 'diverged', 'behind'].includes(repo.state)));
+      return Boolean(state.server.localFix && repo?.installed && (repo.detached || ['dirty', 'diverged', 'behind'].includes(repo.state)));
     }
 
     function canInstallLocal(repo) {
@@ -3106,7 +3106,7 @@
       els.localScan.innerHTML = `${icon('search')}${state.local.scanning ? 'Scanning…' : 'Scan local status'}`;
       els.localUpdateAll.disabled = !available || !state.local.gitAvailable || busy || !eligible.length;
       const fixable = installed.filter(canFixLocal);
-      els.localFixAll.disabled = !available || !state.local.gitAvailable || busy || !fixable.length;
+      els.localFixAll.disabled = !available || !state.server.localFix || !state.local.gitAvailable || busy || !fixable.length;
       els.localFixAll.innerHTML = `${icon('zap')}${state.local.bulk ? 'Fixing…' : 'Fix all'}${fixable.length && !state.local.bulk ? ` (${fixable.length})` : ''}`;
       els.localFixAll.setAttribute('aria-busy', state.local.bulk ? 'true' : 'false');
       els.localAutoFix.disabled = !available;
@@ -3115,7 +3115,8 @@
       els.localReconnect.disabled = busy;
       els.forgetButton.disabled = busy;
       els.localLauncher.classList.toggle('hidden', available || !state.server.checked);
-      els.localHint.textContent = !available ? 'Start the local manager to install, update, and launch apps on this computer.'
+      els.localHint.textContent = available && !state.server.localFix ? 'The running dashboard server is older than this page, so Fix actions are unavailable. Restart or reinstall Repo Dashboard (close its server window and relaunch), then refresh.'
+        : !available ? 'Start the local manager to install, update, and launch apps on this computer.'
         : !state.server.projectInstall ? 'Restart or reinstall Repo Dashboard to enable app installation. Source-only actions remain available in Details.'
         : !state.local.gitAvailable && state.local.scanned ? gitMissingHint()
         : !state.repos.length ? 'Connect GitHub below, then double-click a card to install a local app.'
@@ -3473,9 +3474,9 @@
         const body = await response.json();
         if (!response.ok || !body.ok || body.app !== 'repo-dashboard') throw new Error('Local manager unavailable.');
         state.server = { checked: true, online: true, openai: Boolean(body.openai), model: body.model || '',
-          localRepos: Boolean(body.localRepos && body.csrfToken), projectInstall: Boolean(body.projectInstall), csrfToken: body.csrfToken || '', platform: body.platform || '' };
+          localRepos: Boolean(body.localRepos && body.csrfToken), projectInstall: Boolean(body.projectInstall), localFix: body.capabilities?.localFix === true, csrfToken: body.csrfToken || '', platform: body.platform || '' };
       } catch (error) {
-        state.server = { checked: true, online: false, openai: false, model: '', localRepos: false, projectInstall: false, csrfToken: '', platform: '' };
+        state.server = { checked: true, online: false, openai: false, model: '', localRepos: false, projectInstall: false, localFix: false, csrfToken: '', platform: '' };
       }
       els.localReconnect.disabled = false;
       renderChatMode();
