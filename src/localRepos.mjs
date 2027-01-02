@@ -441,14 +441,29 @@ export function createLocalRepoManager({
   async function stashRepository(fullName) {
     const directory = await verifyRepository(fullName);
     const before = await inspect(fullName);
-    if (before.state === 'blocked') throw new LocalRepoError(before.message);
+    // A detached HEAD is blocked for updates, but stashing its dirty work is
+    // exactly how the automatic fix gets it back onto a branch.
+    if (before.state === 'blocked' && !before.detached) throw new LocalRepoError(before.message);
     if (!before.dirty) throw new LocalRepoError('No local changes to stash. The checkout is already clean.', 409);
     // --include-untracked matches the dashboard's dirty definition (tracked
     // edits + untracked files). The message timestamps the stash so repeated
     // stashes are distinguishable in `git stash list`.
     await git(['stash', 'push', '--include-untracked', '--message', `Repo Dashboard stash ${new Date().toISOString()}`], directory);
-    const after = await inspect(fullName);
-    if (after.dirty) throw new LocalRepoError('Stash did not clear all local changes. Inspect the remaining files in Terminal.', 409);
+    let after = await inspect(fullName);
+    if (after.dirty) {
+      // Some leftovers (for example a second wave of untracked files exposed
+      // by the first stash) clear with one more push.
+      await git(['stash', 'push', '--include-untracked', '--message', `Repo Dashboard stash ${new Date().toISOString()}`], directory, { allowedFailure: true });
+      after = await inspect(fullName);
+    }
+    if (after.dirty) {
+      const remaining = await git(['status', '--porcelain', '--untracked-files=normal'], directory, { allowedFailure: true });
+      const paths = (remaining || '').split('\n').filter(Boolean).slice(0, 5)
+        .map((line) => line.slice(3)).join(', ');
+      throw new LocalRepoError(
+        `Stash did not clear all local changes${paths ? ` (remaining: ${paths})` : ''}. These are usually nested Git repositories, submodules, or files Git is configured to skip; inspect them in Terminal. Your stashed work is safe and can be restored with Restore stash.`,
+        409);
+    }
     return `Stashed local changes in ${fullName}. Restore them with the Restore stash button, or 'git stash pop' in Terminal.`;
   }
 

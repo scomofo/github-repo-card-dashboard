@@ -614,3 +614,18 @@ test('stash-pop restores the newest dashboard stash', async (t) => {
   assert.equal((await readFile(path.join(f.checkout, 'README.md'), 'utf8')).replaceAll('\r\n', '\n'), 'my unfinished work\n');
   await assert.rejects(f.manager.runAction({ fullName, action: 'stash-pop' }), /No stashed changes/);
 });
+
+test('fix returns a dirty detached HEAD to the default branch with work restored', async (t) => {
+  const f = await fixture(t);
+  await f.clone();
+  await git(f.checkout, 'checkout', '--detach', 'HEAD');
+  await writeFile(path.join(f.checkout, 'notes.txt'), 'keep me\n');
+  const before = await f.status();
+  assert.equal(before.detached, true);
+  assert.equal(before.dirty, true);
+  const result = await f.manager.runAction({ fullName, action: 'fix' });
+  assert.match(result.message, /returned to main/);
+  assert.match(result.message, /restored local changes/);
+  assert.equal(result.repo.branch, 'main');
+  assert.equal((await readFile(path.join(f.checkout, 'notes.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'keep me\n');
+});
